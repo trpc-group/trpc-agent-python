@@ -11,8 +11,10 @@ import trpc_agent_sdk.runners  # noqa: F401
 
 from trpc_agent_sdk.evaluation import EvalMetric
 from trpc_agent_sdk.evaluation import EvalStatus
+from trpc_agent_sdk.evaluation import Invocation
 from trpc_agent_sdk.evaluation import PrebuiltMetrics
 from trpc_agent_sdk.evaluation import RougeEvaluator
+from trpc_agent_sdk.types import Content, Part
 
 
 class TestRougeEvaluator:
@@ -59,3 +61,12 @@ class TestRougeEvaluator:
         assert result.overall_eval_status == EvalStatus.NOT_EVALUATED
         assert result.overall_score is None
         assert result.per_invocation_results == []
+
+    @pytest.mark.parametrize("actual_count, expected_count", [(0, 1), (1, 0)])
+    def test_missing_invocations_on_one_side_are_reported(self, skip_if_no_rouge, actual_count, expected_count):
+        metric = EvalMetric(metric_name=PrebuiltMetrics.RESPONSE_MATCH_SCORE.value, threshold=0.8)
+        evaluator = RougeEvaluator(eval_metric=metric)
+
+        turn = Invocation(user_content=Content(parts=[Part(text="Name a color.")]))
+        with pytest.raises(ValueError, match="ROUGE requires invocations on both sides"):
+            evaluator.evaluate_invocations([turn] * actual_count, [turn] * expected_count)
