@@ -139,6 +139,9 @@ class RougeEvaluator(Evaluator):
                                     score=score,
                                     eval_status=self._get_eval_status(score)))
 
+        if not per_invocation_results:
+            return EvaluationResult()
+
         # Calculate overall score
         overall_score = statistics.mean([r.score for r in per_invocation_results])
 

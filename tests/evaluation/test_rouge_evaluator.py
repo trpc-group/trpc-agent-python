@@ -10,6 +10,7 @@ import pytest
 import trpc_agent_sdk.runners  # noqa: F401
 
 from trpc_agent_sdk.evaluation import EvalMetric
+from trpc_agent_sdk.evaluation import EvalStatus
 from trpc_agent_sdk.evaluation import PrebuiltMetrics
 from trpc_agent_sdk.evaluation import RougeEvaluator
 
@@ -50,3 +51,11 @@ class TestRougeEvaluator:
         assert info.metric_value_info.interval is not None
         assert info.metric_value_info.interval.min_value == 0.0
         assert info.metric_value_info.interval.max_value == 1.0
+
+    def test_empty_invocations_are_not_evaluated(self, skip_if_no_rouge):
+        metric = EvalMetric(metric_name=PrebuiltMetrics.RESPONSE_MATCH_SCORE.value, threshold=0.8)
+        result = RougeEvaluator(eval_metric=metric).evaluate_invocations([], [])
+
+        assert result.overall_eval_status == EvalStatus.NOT_EVALUATED
+        assert result.overall_score is None
+        assert result.per_invocation_results == []
