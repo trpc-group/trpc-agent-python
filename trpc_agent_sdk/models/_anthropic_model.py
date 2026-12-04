@@ -34,6 +34,7 @@ from trpc_agent_sdk.types import GenerateContentConfig
 from trpc_agent_sdk.types import GenerateContentResponseUsageMetadata
 from trpc_agent_sdk.types import Part
 from trpc_agent_sdk.types import Tool
+from trpc_agent_sdk.utils import genai_schema_to_json_schema
 
 from . import _constants as const
 from ._llm_model import LLMModel
@@ -367,24 +368,10 @@ class AnthropicModel(LLMModel):
         # Use parameters_json_schema if available, otherwise convert from parameters
         if hasattr(function_declaration, "parameters_json_schema") and function_declaration.parameters_json_schema:
             input_schema = function_declaration.parameters_json_schema
+        elif function_declaration.parameters:
+            input_schema = genai_schema_to_json_schema(function_declaration.parameters)
         else:
-            properties = {}
-            required_params = []
-            if function_declaration.parameters:
-                if function_declaration.parameters.properties:
-                    for key, value in function_declaration.parameters.properties.items():
-                        value_dict = value.model_dump(exclude_none=True)
-                        self._update_type_string(value_dict)
-                        properties[key] = value_dict
-                if function_declaration.parameters.required:
-                    required_params = function_declaration.parameters.required
-
-            input_schema = {
-                "type": "object",
-                "properties": properties,
-            }
-            if required_params:
-                input_schema["required"] = required_params
+            input_schema = {"type": "object", "properties": {}}
 
         return anthropic_types.ToolParam(
             name=function_declaration.name,

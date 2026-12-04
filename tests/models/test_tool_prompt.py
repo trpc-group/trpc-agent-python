@@ -40,6 +40,24 @@ class TestJsonToolPrompt:
         assert '"query"' in prompt
         assert '"limit"' in prompt
 
+    def test_build_prompt_includes_enum(self):
+        """Test that JSON prompts include enum constraints."""
+        func_decl = FunctionDeclaration(name="set_status",
+                                        description="Set status",
+                                        parameters=Schema(type=Type.OBJECT,
+                                                          properties={
+                                                              "status":
+                                                              Schema(type=Type.STRING, enum=["pending", "completed"]),
+                                                          }))
+        tool = Tool(function_declarations=[func_decl])
+
+        prompt_builder = JsonToolPrompt()
+        prompt = prompt_builder.build_prompt([tool])
+
+        assert '"enum": [' in prompt
+        assert '"pending"' in prompt
+        assert '"completed"' in prompt
+
     def test_build_prompt_with_multiple_tools(self):
         """Test building JSON prompt with multiple tools."""
         func_decl1 = FunctionDeclaration(name="search",
@@ -222,6 +240,54 @@ class TestXmlToolPrompt:
         assert "Search for information" in prompt
         assert "<function_calls>" in prompt
         assert "<invoke>" in prompt
+
+    def test_build_prompt_includes_enum_values(self):
+        """Test that XML prompts include enum constraints."""
+        func_decl = FunctionDeclaration(name="set_status",
+                                        description="Set status",
+                                        parameters=Schema(type=Type.OBJECT,
+                                                          properties={
+                                                              "status":
+                                                              Schema(type=Type.STRING, enum=["pending", "completed"]),
+                                                          }))
+        tool = Tool(function_declarations=[func_decl])
+
+        prompt_builder = XmlToolPrompt()
+        prompt = prompt_builder.build_prompt([tool])
+
+        assert "allowed: pending, completed" in prompt
+
+    def test_build_prompt_decodes_numeric_enum_values(self):
+        """Numeric enum values are rendered as numbers, not encoded strings."""
+        func_decl = FunctionDeclaration(name="set_quick_approve",
+                                        description="Set quick approve",
+                                        parameters=Schema(type=Type.OBJECT,
+                                                          properties={
+                                                              "enabled":
+                                                              Schema(type=Type.INTEGER, enum=["0", "1"], format="enum"),
+                                                          }))
+        tool = Tool(function_declarations=[func_decl])
+
+        prompt = XmlToolPrompt().build_prompt([tool])
+
+        assert "allowed: 0, 1" in prompt
+
+    def test_build_prompt_decodes_boolean_enum_values(self):
+        """Boolean enum values are rendered as JSON literals."""
+        func_decl = FunctionDeclaration(name="set_flag",
+                                        description="Set flag",
+                                        parameters=Schema(type=Type.OBJECT,
+                                                          properties={
+                                                              "enabled":
+                                                              Schema(type=Type.BOOLEAN,
+                                                                     enum=["true", "false"],
+                                                                     format="enum"),
+                                                          }))
+        tool = Tool(function_declarations=[func_decl])
+
+        prompt = XmlToolPrompt().build_prompt([tool])
+
+        assert "allowed: true, false" in prompt
 
     def test_build_prompt_includes_tool_use_instructions(self):
         """Test that build_prompt includes proper tool use instructions."""

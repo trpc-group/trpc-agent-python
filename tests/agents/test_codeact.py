@@ -33,6 +33,7 @@ from trpc_agent_sdk.codeact import (
     CodeActResponseProcessor,
     InProcessCodeActRuntime,
     create_codeact_execution_result,
+    describe_codeact_object,
     parse_codeact_result,
     prepare_codeact_code,
 )
@@ -41,7 +42,7 @@ from trpc_agent_sdk.models import LLMModel, LlmRequest, LlmResponse
 from trpc_agent_sdk.runners import Runner
 from trpc_agent_sdk.sessions import InMemorySessionService
 from trpc_agent_sdk.tools import FunctionTool
-from trpc_agent_sdk.types import Content, GenerateContentResponseUsageMetadata, Part
+from trpc_agent_sdk.types import Content, FunctionDeclaration, GenerateContentResponseUsageMetadata, Part, Schema, Type
 
 
 async def _unused_model_factory(_: dict[str, Any]):
@@ -597,3 +598,33 @@ async def test_codeact_tool_can_delegate_user_code_to_code_executor():
     assert executor.last_input is not None
     assert executor.last_input.code_blocks[0].code == "print(7)"
     assert next(event for event in events if event.object == "codeact.result").get_text() == '{"value":7}'
+
+
+def test_describe_codeact_object_decodes_enum():
+    """CodeAct doc output restores typed enum values from GenAI schemas."""
+
+    class _Tool:
+
+        name = "set_quick_approve"
+        description = "Set quick approve"
+
+        def _get_declaration(self):
+            return FunctionDeclaration(
+                name=self.name,
+                description=self.description,
+                parameters=Schema(
+                    type=Type.OBJECT,
+                    properties={
+                        "enabled": Schema(type=Type.INTEGER, enum=["0", "1"], format="enum"),
+                    },
+                ),
+            )
+
+    def target():
+        pass
+
+    target.__codeact_tool__ = _Tool()
+    payload = json.loads(describe_codeact_object(target))
+    parameter = payload["declaration"]["parameters"]["properties"]["enabled"]
+    assert parameter["enum"] == [0, 1]
+    assert "format" not in parameter

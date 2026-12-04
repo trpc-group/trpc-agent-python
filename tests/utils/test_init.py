@@ -21,6 +21,8 @@ from trpc_agent_sdk.utils._registry_factory import BaseRegistryFactory as _BRF
 from trpc_agent_sdk.utils._singleton import SingletonBase as _SB
 from trpc_agent_sdk.utils._singleton import SingletonMeta as _SM
 from trpc_agent_sdk.utils._singleton import singleton as _sg
+from trpc_agent_sdk.utils._tool_schema import encode_enum_values as _eev
+from trpc_agent_sdk.utils._tool_schema import genai_schema_to_json_schema as _gsjs
 
 
 class TestAllExports:
@@ -37,6 +39,8 @@ class TestAllExports:
             "SingletonBase",
             "SingletonMeta",
             "singleton",
+            "encode_enum_values",
+            "genai_schema_to_json_schema",
         }
         assert set(utils_pkg.__all__) == expected
 
@@ -51,3 +55,5 @@ class TestAllExports:
         assert utils_pkg.SingletonBase is _SB
         assert utils_pkg.SingletonMeta is _SM
         assert utils_pkg.singleton is _sg
+        assert utils_pkg.encode_enum_values is _eev
+        assert utils_pkg.genai_schema_to_json_schema is _gsjs

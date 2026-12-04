@@ -69,6 +69,7 @@ async def run_mcp_agent():
         "Calculate 15 multiplied by 3.5",
         "How is the weather in Shanghai?",
         "What is 100 divided by 4?",
+        "Enable quick approve by calling set_quick_approve with quick_approve_enabled=1",
     ]
 
     try:

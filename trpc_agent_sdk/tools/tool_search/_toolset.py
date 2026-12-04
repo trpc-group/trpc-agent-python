@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 import threading
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from trpc_agent_sdk.models import LlmRequest
 from trpc_agent_sdk.types import FunctionDeclaration
 from trpc_agent_sdk.types import Schema
 from trpc_agent_sdk.types import Type
+from trpc_agent_sdk.utils import genai_schema_to_json_schema
 
 from .._base_tool import BaseTool
 from .._long_running_tool import LongRunningFunctionTool
@@ -1238,10 +1240,12 @@ def _document_text(
     description: str,
     declaration: FunctionDeclaration,
 ) -> str:
-    declaration_json = declaration.model_dump_json(
-        exclude_none=True,
-        by_alias=True,
-    )
+    payload = declaration.model_dump(mode="json", exclude_none=True, by_alias=True)
+    if declaration.parameters:
+        payload["parameters"] = genai_schema_to_json_schema(declaration.parameters)
+    if declaration.response:
+        payload["response"] = genai_schema_to_json_schema(declaration.response)
+    declaration_json = json.dumps(payload, ensure_ascii=False)
     return (f"Tool: {name}\n"
             f"Description: {description}\n"
             f"Declaration: {declaration_json}")
@@ -1309,11 +1313,7 @@ def _input_schema(declaration: FunctionDeclaration) -> dict[str, Any]:
         return _normalize_json_schema(dict(declaration.parameters_json_schema))
     if declaration.parameters is None:
         return {}
-    return _normalize_json_schema(declaration.parameters.model_dump(
-        mode="json",
-        exclude_none=True,
-        by_alias=True,
-    ))
+    return _normalize_json_schema(genai_schema_to_json_schema(declaration.parameters))
 
 
 def _normalize_json_schema(value: Any) -> Any:
