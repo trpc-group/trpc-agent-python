@@ -35,6 +35,7 @@ from pydantic import BaseModel
 
 from trpc_agent_sdk.context import InvocationContext
 from trpc_agent_sdk.exceptions import RunLimitType
+from trpc_agent_sdk.utils import genai_schema_to_json_schema
 
 if TYPE_CHECKING:
     from trpc_agent_sdk.tools import BaseTool
@@ -260,8 +261,17 @@ def describe_codeact_object(value: Any) -> str:
         }
         declaration = tool._get_declaration()  # pylint: disable=protected-access
         if declaration is not None:
-            details["declaration"] = (declaration.model_dump(mode="json", exclude_none=True) if isinstance(
-                declaration, BaseModel) else declaration)
+            if isinstance(declaration, BaseModel):
+                declaration_dict = declaration.model_dump(mode="json", exclude_none=True)
+                parameters = getattr(declaration, "parameters", None)
+                if parameters:
+                    declaration_dict["parameters"] = genai_schema_to_json_schema(parameters)
+                response = getattr(declaration, "response", None)
+                if response:
+                    declaration_dict["response"] = genai_schema_to_json_schema(response)
+                details["declaration"] = declaration_dict
+            else:
+                details["declaration"] = declaration
         return json.dumps(details, ensure_ascii=False, default=str)
 
     details: dict[str, Any] = {

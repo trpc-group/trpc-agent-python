@@ -29,6 +29,7 @@ services, enabling agents to utilize MCP tools as part of their toolset.
 
 from __future__ import annotations
 
+import copy
 from typing import Optional
 from typing import Union
 from typing_extensions import override
@@ -41,6 +42,7 @@ from trpc_agent_sdk.filter import BaseFilter
 from trpc_agent_sdk.log import logger
 from trpc_agent_sdk.types import FunctionDeclaration
 from trpc_agent_sdk.types import Schema
+from trpc_agent_sdk.utils import encode_enum_values
 
 from .._base_tool import BaseTool
 from ..utils import SCHEMA_FIELDS
@@ -105,8 +107,8 @@ class MCPTool(BaseTool):
         if not schema:
             return schema
 
-        # Create a copy to avoid modifying the original
-        schema_dict = schema.copy()
+        # Create a deep copy to avoid modifying the original schema
+        schema_dict = copy.deepcopy(schema)
 
         # Convert $defs to defs (JSON Schema -> GenAI Schema)
         if '$defs' in schema_dict:
@@ -143,6 +145,10 @@ class MCPTool(BaseTool):
             if schema_dict['type']:  # Ensure the list is not empty
                 schema_dict['type'] = schema_dict['type'][0]
 
+        # Normalize enum values: GenAI Schema only accepts list[str] for enum
+        if 'enum' in schema_dict:
+            self._normalize_enum(schema_dict)
+
         # Recursively clean nested properties
         if 'properties' in schema_dict and isinstance(schema_dict['properties'], dict):
             for prop_name, prop_schema in schema_dict['properties'].items():
@@ -162,6 +168,37 @@ class MCPTool(BaseTool):
             ]
 
         return schema_dict
+
+    def _normalize_enum(self, schema_dict: dict) -> None:
+        """Normalize enum values to the string form required by GenAI Schema.
+
+        GenAI Schema stores enum values as ``list[str]`` only. Numeric and
+        boolean values are encoded as JSON literal strings so the reverse
+        conversion in model adapters can restore their original type.
+
+        Args:
+            schema_dict: Schema dictionary to normalize in place.
+        """
+        enum_values = schema_dict.get('enum')
+        if not isinstance(enum_values, list) or not enum_values:
+            schema_dict.pop('enum', None)
+            return
+
+        type_value = schema_dict.get('type')
+        if isinstance(type_value, list):
+            type_value = type_value[0] if type_value else None
+        type_name = str(type_value).lower() if type_value is not None else None
+
+        encoded = encode_enum_values(enum_values, type_name)
+        if encoded is None:
+            logger.warning("Dropping enum values that cannot be represented in GenAI Schema "
+                           "for type %r: %r", type_value, enum_values)
+            schema_dict.pop('enum', None)
+            return
+
+        schema_dict['enum'] = encoded
+        if type_name in ('integer', 'number', 'boolean') and not schema_dict.get('format'):
+            schema_dict['format'] = 'enum'
 
     @override
     def _get_declaration(self) -> FunctionDeclaration:
