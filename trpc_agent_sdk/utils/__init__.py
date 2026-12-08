@@ -19,6 +19,8 @@ from ._registry_factory import BaseRegistryFactory
 from ._singleton import SingletonBase
 from ._singleton import SingletonMeta
 from ._singleton import singleton
+from ._tool_schema import encode_enum_values
+from ._tool_schema import genai_schema_to_json_schema
 
 __all__ = [
     "AsyncClosingContextManager",
@@ -31,4 +33,6 @@ __all__ = [
     "SingletonBase",
     "SingletonMeta",
     "singleton",
+    "encode_enum_values",
+    "genai_schema_to_json_schema",
 ]
