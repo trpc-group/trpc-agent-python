@@ -1,0 +1,23 @@
+# Custom DSH profile for the DSHAgent example.
+#
+# DSHAgent generates the `llm-pi-ai` route from DSHConfig.model when its
+# provider is openai, openai-responses or anthropic, so this profile only needs
+# the bundle composition. The generated route reads TRPC_DSH_API_KEY, which
+# DSHAgent fills from DSHModel.api_key.
+#
+# `deepseek-official` uses the base profile's native route and needs no route
+# here either.
+#
+# If DSHConfig.model is None or uses another provider, DSHAgent cannot generate
+# a route. Add your own route here, for example:
+#
+# - id: llm-pi-ai
+#   config:
+#     providers:
+#       my-gateway:
+#         apiKeyEnv: MY_GATEWAY_API_KEY
+#         baseURL: https://gateway.example/v1
+#         api: openai-completions
+#         models:
+#           - id: your-model
+[]

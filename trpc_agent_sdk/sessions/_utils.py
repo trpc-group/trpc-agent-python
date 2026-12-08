@@ -83,6 +83,31 @@ def is_summary_anchor(event: Event) -> bool:
     return (event.author and event.author.lower() == "user") or event.is_summary_event()
 
 
+# Reserved prefix for Session.state keys owned by framework runtimes and
+# persisted as backend continuation tokens (GraphAgent checkpoints and
+# interrupt markers, the DSHAgent session JSONL snapshot). These keys must
+# never be emitted to external clients (AG-UI state snapshots/deltas) nor
+# accepted back as inbound state patches: echoing them back would clobber the
+# continuation state the next run resumes from.
+INTERNAL_STATE_PREFIX = "_trpc_"
+
+
+def is_internal_state_key(key: Any) -> bool:
+    """Whether a Session.state key is a framework-internal continuation token.
+
+    Framework-internal keys (``_trpc_*``) are backend continuation tokens that
+    external clients neither need to see nor are allowed to overwrite.
+
+    Args:
+        key: A candidate state key.
+
+    Returns:
+        True when the key is framework-internal and must be filtered at the
+        client boundary (outbound snapshots/deltas and inbound state patches).
+    """
+    return isinstance(key, str) and key.startswith(INTERNAL_STATE_PREFIX)
+
+
 def find_events_for_summary(events: list[Event],
                             keep_recent_count: int = 10,
                             start_by_user_turn: bool = True) -> tuple[list[Event], int]:

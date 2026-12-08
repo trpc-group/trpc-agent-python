@@ -1,0 +1,559 @@
+# Tencent is pleased to support the open source community by making tRPC-Agent-Python available.
+#
+# Copyright (C) 2026 Tencent. All rights reserved.
+#
+# tRPC-Agent-Python is licensed under Apache-2.0.
+"""DSH-backed tRPC agent."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+from collections.abc import AsyncGenerator
+from collections.abc import Awaitable
+from collections.abc import Callable
+from typing import Any
+from urllib.parse import unquote
+
+from deepseek_harness import JsonObject
+from pydantic import Field
+from pydantic import PrivateAttr
+
+from trpc_agent_sdk.agents import BaseAgent
+from trpc_agent_sdk.context import InvocationContext
+from trpc_agent_sdk.events import Event
+from trpc_agent_sdk.log import logger
+from trpc_agent_sdk.sessions import session_key
+from trpc_agent_sdk.types import Content
+from trpc_agent_sdk.types import FileData
+from trpc_agent_sdk.types import FunctionCall
+from trpc_agent_sdk.types import FunctionResponse
+from trpc_agent_sdk.types import Part
+
+from ._config import DSHConfig
+from ._protocol import DSHRunInput
+from ._protocol import DeltaFrame
+from ._protocol import EventFrame
+from ._protocol import Frame
+from ._protocol import TRPC_DSH_SESSION_KEY
+from ._runtime import DSHRuntime
+
+_IMAGE_MIME_TYPES = frozenset({
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+})
+
+
+class DSHAgent(BaseAgent):
+    """Run tRPC invocations through a DeepSeek Harness runtime.
+
+    One ``DSHAgent`` owns one DSH subprocess. Call :meth:`init` once before the
+    first run and :meth:`destroy` when the process is no longer needed. The
+    model is configured by DSH, not by the tRPC framework; see
+    :class:`~trpc_agent_sdk.plugins.dsh.DSHConfig`.
+    """
+
+    dsh_conf: DSHConfig = Field(repr=False, exclude=True)
+    """DSH launch, workspace, and model configuration.
+
+    Model selection lives in ``dsh_conf.model``. ``DSHAgent`` never calls the
+    model directly; it only forwards the selection to DSH.
+
+    Example:
+        >>> DSHAgent(
+        ...     name="dsh_agent",
+        ...     dsh_conf=DSHConfig(
+        ...         dsh_home="/data/dsh-home",
+        ...         profile="custom",
+        ...         model=DSHModel(
+        ...             provider="openai",
+        ...             base_url="https://gateway.example/v1",
+        ...             model="deepseek-chat",
+        ...         ),
+        ...     ),
+        ... )
+    """
+
+    custom_persistent: bool = Field(default=False, exclude=True)
+    """Whether the user profile's persistence plugin owns the DSH session JSONL.
+
+    ``False`` (default): the framework reads/writes
+    ``Session.state[TRPC_DSH_SESSION_KEY]`` and sends ``jsonl`` with each
+    prompt. ``True``: the framework leaves session state alone, omits
+    ``jsonl`` from the prompt and never calls ``session/trpc-jsonl``; the
+    user's DSH ``SessionPersistence`` plugin must persist/restore it.
+    """
+
+    custom_dsh_input: Callable[
+        [InvocationContext, DSHRunInput],
+        Awaitable[None],
+    ] | None = Field(default=None, exclude=True)
+    """Optional async callback invoked once per turn.
+
+    It runs after the framework has built the default :class:`DSHRunInput`
+    (including text / image / file blocks) and before ``session/trpc-prompt``
+    is sent. Mutate ``run_input`` in place; the framework always sends the
+    object it built, so returning a new ``DSHRunInput`` is not supported.
+    Typical uses are setting a per-user ``cwd``, adding a durable attachment
+    block, or replacing ``run_input.jsonl``.
+
+    ``Part.file_data`` URIs that are not base64 data URIs are skipped with a
+    warning; the callback can inspect ``ctx.user_content`` and append a
+    replacement block to ``run_input.content_blocks``.
+
+    Example:
+        >>> async def custom_dsh_input(
+        ...     ctx: InvocationContext,
+        ...     run_input: DSHRunInput,
+        ... ) -> None:
+        ...     run_input.cwd = f"/workspace/{ctx.user_id}"
+    """
+
+    _runtime: DSHRuntime | None = PrivateAttr(default=None)
+
+    async def init(self) -> None:
+        """Start the DSH runtime and complete the initialize handshake.
+
+        This is an application-lifecycle call, not a per-turn call: call it once
+        at startup and ``destroy()`` once before exit. Calling it more than once
+        in sequence is a no-op; concurrent calls are not supported.
+        """
+
+        if self._runtime is None:
+            self._runtime = DSHRuntime(
+                self.dsh_conf,
+                custom_persistent=self.custom_persistent,
+            )
+        try:
+            await self._runtime.init()
+        except BaseException:
+            self._runtime = None
+            raise
+
+    async def destroy(self) -> None:
+        """Shut down the DSH runtime and release its subprocess."""
+
+        if self._runtime is None:
+            return
+        try:
+            await self._runtime.destroy()
+        finally:
+            self._runtime = None
+
+    async def _run_async_impl(
+        self,
+        ctx: InvocationContext,
+    ) -> AsyncGenerator[Event, None]:
+        runtime = self._runtime
+        if runtime is None:
+            raise RuntimeError("DSHAgent is not initialized; call init() first")
+
+        run_input = await self._prepare_run(ctx)
+        converter = _EventConverter(
+            invocation_id=ctx.invocation_id,
+            author=self.name,
+            branch=ctx.branch,
+        )
+
+        try:
+            async for frame in runtime.run(run_input):
+                event = converter.convert(frame)
+                if event is not None:
+                    yield event
+        except Exception:
+            # Turn errors still persist the snapshot before the exception escapes.
+            state_event = await self._final_state_event(ctx, runtime, run_input.session_id)
+            if state_event is not None:
+                yield state_event
+            raise
+
+        state_event = await self._final_state_event(ctx, runtime, run_input.session_id)
+        if state_event is not None:
+            yield state_event
+
+    async def _final_state_event(
+        self,
+        ctx: InvocationContext,
+        runtime: DSHRuntime,
+        session_id: str,
+    ) -> Event | None:
+        if self.custom_persistent:
+            return None
+        try:
+            jsonl = await runtime.get_jsonl(session_id)
+        except Exception as ex:
+            logger.warning(
+                "Failed to fetch DSH session JSONL for session %s: %s",
+                session_id,
+                ex,
+                exc_info=True,
+            )
+            return None
+        state_event = Event(
+            invocation_id=ctx.invocation_id,
+            author=self.name,
+            branch=ctx.branch,
+            visible=False,
+            partial=False,
+        )
+        state_event.actions.state_delta[TRPC_DSH_SESSION_KEY] = jsonl
+        return state_event
+
+    async def _prepare_run(self, ctx: InvocationContext) -> DSHRunInput:
+        if self.custom_persistent:
+            jsonl = None
+        else:
+            raw = ctx.session.state.get(TRPC_DSH_SESSION_KEY)
+            jsonl = raw if isinstance(raw, str) else ""
+
+        run_input = DSHRunInput(
+            session_id=session_key(ctx.app_name, ctx.user_id, ctx.session.id),
+            content_blocks=self._default_content_blocks(ctx.user_content),
+            # _run_async_impl has already validated _runtime.
+            cwd=str(self._runtime.runtime_cwd),
+            jsonl=jsonl,
+            meta=dict(ctx.run_config.custom_data) if ctx.run_config else {},
+        )
+        if self.custom_dsh_input is not None:
+            built = await self.custom_dsh_input(ctx, run_input)
+            if built is not None and built is not run_input:
+                raise TypeError("custom_dsh_input must modify run_input in place")
+        if self.custom_persistent and run_input.jsonl is not None:
+            raise ValueError("custom_dsh_input must not set jsonl when custom_persistent=True")
+        self._validate_run_input(run_input)
+        return run_input
+
+    def _default_content_blocks(self, content: Content | None) -> list[JsonObject]:
+        """Convert text, inline bytes, and base64 data URIs into DSH content blocks.
+
+        Image/file bytes are sent as encoded blocks; the JS plugin admits them
+        into durable attachment references before creating the user message.
+        ``Part.file_data`` is only converted for the
+        ``data:<mime>;base64,<payload>`` form. Other URIs, malformed data URIs,
+        invalid base64, MIME conflicts, and empty payloads are skipped with a
+        warning; ``custom_dsh_input`` can append a replacement block.
+        """
+
+        blocks: list[JsonObject] = []
+        if content is None or not content.parts:
+            return blocks
+
+        for index, part in enumerate(content.parts):
+            text = getattr(part, "text", None)
+            if isinstance(text, str) and text:
+                blocks.append({"type": "text", "text": text})
+                continue
+
+            inline = getattr(part, "inline_data", None)
+            if inline is not None:
+                data = getattr(inline, "data", None)
+                if not isinstance(data, (bytes, bytearray)):
+                    raise ValueError("DSH inline_data requires bytes")
+                if not data:
+                    raise ValueError("DSH inline_data must not be empty")
+
+                mime_type = getattr(inline, "mime_type", None)
+                mime = mime_type.strip().lower() if isinstance(mime_type, str) else ""
+                blocks.append(self._encoded_block(bytes(data), mime, self._part_name(part)))
+                continue
+
+            file_data = getattr(part, "file_data", None)
+            if file_data is not None:
+                block = self._data_uri_block(index, part, file_data)
+                if block is not None:
+                    blocks.append(block)
+
+        return blocks
+
+    def _encoded_block(
+        self,
+        data: bytes,
+        mime_type: str,
+        name: str | None,
+    ) -> JsonObject:
+        """Build one encoded image/file block from raw bytes."""
+
+        encoded = base64.b64encode(data).decode("ascii")
+        if mime_type in _IMAGE_MIME_TYPES:
+            block: JsonObject = {
+                "type": "image",
+                "data": encoded,
+                "mimeType": mime_type,
+            }
+        else:
+            block = {"type": "file", "data": encoded}
+        if name is not None:
+            block["name"] = name
+        return block
+
+    def _part_name(self, part: Part) -> str | None:
+        metadata = getattr(part, "part_metadata", None)
+        name = metadata.get("name") if isinstance(metadata, dict) else None
+        return name if isinstance(name, str) and name else None
+
+    def _data_uri_block(
+        self,
+        index: int,
+        part: Part,
+        file_data: FileData,
+    ) -> JsonObject | None:
+        """Convert a base64 data URI, or warn and drop it."""
+
+        uri = getattr(file_data, "file_uri", None)
+        display_name = getattr(file_data, "display_name", None)
+        name = display_name if isinstance(display_name, str) and display_name else self._part_name(part)
+        label = name or "<unnamed>"
+
+        if not isinstance(uri, str) or not uri.startswith("data:"):
+            scheme = uri.split(":", 1)[0] if isinstance(uri, str) and ":" in uri else "unknown"
+            logger.warning(
+                "Dropping DSH file_data part %d (%s): unsupported URI scheme %r; "
+                "only data:<mime>;base64,<payload> is supported",
+                index,
+                label,
+                scheme,
+            )
+            return None
+
+        header, sep, payload = uri[5:].partition(",")
+        segments = header.split(";")
+        if not sep or len(segments) != 2 or segments[1] != "base64":
+            logger.warning(
+                "Dropping DSH file_data part %d (%s): expected data:<mime>;base64,<payload>",
+                index,
+                label,
+            )
+            return None
+
+        mime = segments[0].strip().lower()
+        if not mime:
+            logger.warning(
+                "Dropping DSH file_data part %d (%s): missing MIME type",
+                index,
+                label,
+            )
+            return None
+
+        declared = getattr(file_data, "mime_type", None)
+        declared_mime = declared.strip().lower() if isinstance(declared, str) else ""
+        if declared_mime and declared_mime != mime:
+            logger.warning(
+                "Dropping DSH file_data part %d (%s): mime_type %r conflicts with data URI MIME %r",
+                index,
+                label,
+                declared_mime,
+                mime,
+            )
+            return None
+
+        # RFC 2397 allows the data to be percent-encoded, and producers such as
+        # ``base64.encodebytes`` wrap the payload at 76 characters. Normalize
+        # both before validating.
+        normalized = re.sub(r"\s+", "", unquote(payload))
+        try:
+            data = base64.b64decode(normalized, validate=True)
+        except ValueError:
+            logger.warning(
+                "Dropping DSH file_data part %d (%s): payload is not valid base64",
+                index,
+                label,
+            )
+            return None
+
+        if not data:
+            logger.warning(
+                "Dropping DSH file_data part %d (%s): empty payload",
+                index,
+                label,
+            )
+            return None
+
+        return self._encoded_block(data, mime, name)
+
+    def _validate_content_blocks(self, blocks: list[JsonObject]) -> None:
+        if not isinstance(blocks, list):
+            raise TypeError("DSHRunInput.content_blocks must be a list")
+        if not blocks:
+            raise ValueError("DSHRunInput.content_blocks must not be empty")
+
+        for block in blocks:
+            if not isinstance(block, dict):
+                raise TypeError("DSHRunInput.content_blocks must contain JSON objects")
+            block_type = block.get("type")
+            if not isinstance(block_type, str) or not block_type:
+                raise ValueError("DSH content block requires a non-empty string type")
+
+            if block_type == "text":
+                text = block.get("text")
+                if not isinstance(text, str) or not text:
+                    raise ValueError("DSH text block requires a non-empty text field")
+                continue
+
+            if block_type not in ("image", "file"):
+                # DSH content blocks are merge-extensible; let the runtime validate
+                # plugin-defined types.
+                continue
+
+            has_attachment = isinstance(block.get("attachment"), dict)
+            data = block.get("data")
+            has_data = isinstance(data, str) and bool(data)
+            if has_attachment == has_data:
+                raise ValueError(f"DSH {block_type} block requires exactly one of attachment or data")
+            if block_type == "image" and has_data:
+                mime_type = block.get("mimeType")
+                if not isinstance(mime_type, str) or not mime_type:
+                    raise ValueError("encoded DSH image block requires mimeType")
+
+    def _validate_run_input(self, run_input: DSHRunInput) -> None:
+        """Validate the final input after ``custom_dsh_input`` has run."""
+
+        if not isinstance(run_input.session_id, str):
+            raise TypeError("DSHRunInput.session_id must be a string")
+        if not run_input.session_id.strip():
+            raise ValueError("DSHRunInput.session_id must not be empty")
+
+        self._validate_content_blocks(run_input.content_blocks)
+
+        if run_input.jsonl is not None and not isinstance(run_input.jsonl, str):
+            raise TypeError("DSHRunInput.jsonl must be a string")
+
+        if run_input.cwd is not None:
+            if not isinstance(run_input.cwd, str):
+                raise TypeError("DSHRunInput.cwd must be a string")
+            if not run_input.cwd.strip():
+                raise ValueError("DSHRunInput.cwd must not be empty")
+
+        if not isinstance(run_input.meta, dict):
+            raise TypeError("DSHRunInput.meta must be a JSON object")
+
+
+class _EventConverter:
+    """Convert DSH frames into tRPC events for one invocation.
+
+    The converter keeps the ``callId`` to tool-name mapping produced by
+    ``tool/call`` events so later ``tool/result`` events can name the tool.
+    One instance must be used per invocation; the mapping must not be shared
+    across concurrent runs.
+    """
+
+    def __init__(
+        self,
+        *,
+        invocation_id: str,
+        author: str,
+        branch: str | None,
+    ) -> None:
+        self._invocation_id = invocation_id
+        self._author = author
+        self._branch = branch
+        self._call_names: dict[str, str] = {}
+
+    def convert(self, frame: Frame) -> Event | None:
+        """Convert one DSH frame into a tRPC event, or ``None`` for non-surface frames."""
+
+        if isinstance(frame, DeltaFrame):
+            return Event(
+                invocation_id=self._invocation_id,
+                author=self._author,
+                branch=self._branch,
+                content=Content(
+                    role="model",
+                    parts=[Part(text=frame.text, thought=frame.kind == "reasoning")],
+                ),
+                partial=True,
+            )
+        if isinstance(frame, EventFrame):
+            return self._session_event(frame.event_type, frame.data)
+        return None
+
+    def _session_event(self, event_type: str, data: JsonObject) -> Event | None:
+        if event_type == "assistant/message":
+            return self._assistant_message_event(data)
+        if event_type == "tool/call":
+            part = self._tool_call_part(data)
+            if part is None:
+                return None
+            return Event(
+                invocation_id=self._invocation_id,
+                author=self._author,
+                branch=self._branch,
+                content=Content(role="model", parts=[part]),
+                partial=False,
+            )
+        if event_type == "tool/result":
+            part = self._tool_result_part(data)
+            if part is None:
+                return None
+            return Event(
+                invocation_id=self._invocation_id,
+                author=self._author,
+                branch=self._branch,
+                content=Content(role="model", parts=[part]),
+                partial=False,
+            )
+        return None
+
+    def _assistant_message_event(self, data: dict[str, Any]) -> Event | None:
+        message = data.get("message")
+        if not isinstance(message, dict):
+            return None
+        parts: list[Part] = []
+        content = message.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                block_type = block.get("type")
+                if block_type == "text" and isinstance(block.get("text"), str):
+                    parts.append(Part(text=block["text"]))
+                elif block_type == "reasoning" and isinstance(block.get("text"), str):
+                    parts.append(Part(text=block["text"], thought=True))
+        if not parts:
+            return None
+        return Event(
+            invocation_id=self._invocation_id,
+            author=self._author,
+            branch=self._branch,
+            content=Content(role="model", parts=parts),
+            partial=False,
+        )
+
+    def _tool_call_part(self, data: dict[str, Any]) -> Part | None:
+        call_id = data.get("callId")
+        name = data.get("name")
+        if not isinstance(call_id, str) or not isinstance(name, str):
+            return None
+        arguments = data.get("arguments")
+        try:
+            args = json.loads(arguments) if isinstance(arguments, str) and arguments else {}
+        except json.JSONDecodeError:
+            args = {"raw": arguments}
+        if not isinstance(args, dict):
+            args = {"value": args}
+        self._call_names[call_id] = name
+        return Part(function_call=FunctionCall(id=call_id, name=name, args=args))
+
+    def _tool_result_part(self, data: dict[str, Any]) -> Part | None:
+        message = data.get("message")
+        if not isinstance(message, dict):
+            return None
+        call_id = message.get("toolCallId")
+        if not isinstance(call_id, str):
+            return None
+        texts: list[str] = []
+        content = message.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and isinstance(block.get("text"), str):
+                    texts.append(block["text"])
+        response: dict[str, Any] = {"result": "".join(texts)}
+        if message.get("isError") is True:
+            response["is_error"] = True
+        return Part(function_response=FunctionResponse(
+            id=call_id,
+            name=self._call_names.get(call_id, "tool"),
+            response=response,
+        ))
