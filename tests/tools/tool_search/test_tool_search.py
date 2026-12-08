@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from unittest.mock import patch
 
 import pytest
@@ -33,8 +34,12 @@ from trpc_agent_sdk.tools.tool_search import Toolbox
 from trpc_agent_sdk.tools.tool_search import ToolSearchDocument
 from trpc_agent_sdk.tools.tool_search import ToolSearchOptions
 from trpc_agent_sdk.tools.tool_search import ToolSearchToolSet
+from trpc_agent_sdk.tools.tool_search._toolset import _document_text
 from trpc_agent_sdk.types import FunctionCall
+from trpc_agent_sdk.types import FunctionDeclaration
 from trpc_agent_sdk.types import GenerateContentConfig
+from trpc_agent_sdk.types import Schema
+from trpc_agent_sdk.types import Type
 
 
 class _StubAgent(BaseAgent):
@@ -963,3 +968,21 @@ class TestState:
 
         context.branch = "branch-b"
         assert "read_file" not in [tool.name for tool in await toolset.get_tools(context)]
+
+
+def test_document_text_decodes_enum():
+    declaration = FunctionDeclaration(
+        name="set_quick_approve",
+        description="Set quick approve",
+        parameters=Schema(
+            type=Type.OBJECT,
+            properties={
+                "enabled": Schema(type=Type.INTEGER, enum=["0", "1"], format="enum"),
+            },
+        ),
+    )
+
+    text = _document_text("set_quick_approve", "Set quick approve", declaration)
+
+    assert '"enum": [0, 1]' in text
+    assert '"format": "enum"' not in text

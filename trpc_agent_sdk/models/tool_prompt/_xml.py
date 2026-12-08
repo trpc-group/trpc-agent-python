@@ -14,6 +14,8 @@ from typing_extensions import override
 from trpc_agent_sdk.types import FunctionCall
 from trpc_agent_sdk.types import Tool
 from trpc_agent_sdk.utils import json_loads_repair
+from trpc_agent_sdk.utils._tool_schema import _decode_enum_values
+from trpc_agent_sdk.utils._tool_schema import _genai_type_name
 
 from ._base import ToolPrompt
 
@@ -126,10 +128,20 @@ class XmlToolPrompt(ToolPrompt):
                     if hasattr(param_type, "value"):
                         param_type = param_type.value
                     param_desc = getattr(param_schema, "description", "")
+                    enum_values = getattr(param_schema, "enum", None)
+                    if enum_values:
+                        decoded = _decode_enum_values(enum_values, _genai_type_name(getattr(param_schema, "type",
+                                                                                            None)))
+                        if decoded is not None:
+                            enum_values = decoded
 
                     param_line = f"<{param_name}> ({param_type})"
                     if param_desc:
                         param_line += f": {param_desc}"
+                    if enum_values:
+                        rendered = ", ".join(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+                                             for value in enum_values)
+                        param_line += f" (allowed: {rendered})"
                     param_line += f" </{param_name}>"
                     param_lines.append(param_line)
 

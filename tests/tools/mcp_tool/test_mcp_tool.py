@@ -21,16 +21,19 @@ from trpc_agent_sdk.tools.mcp_tool._mcp_tool import MCPTool
 from trpc_agent_sdk.tools.mcp_tool._mcp_session_manager import MCPSessionManager
 from trpc_agent_sdk.types import FunctionDeclaration, Schema
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _make_mcp_tool(name="test_tool", description="A test tool", input_schema=None):
     return McpBaseTool(
         name=name,
         description=description,
-        inputSchema=input_schema or {"type": "object", "properties": {}},
+        inputSchema=input_schema or {
+            "type": "object",
+            "properties": {}
+        },
     )
 
 
@@ -50,7 +53,9 @@ def _make_mcp_tool_instance(name="test_tool", description="A test tool", input_s
 # Tests: __init__
 # ---------------------------------------------------------------------------
 
+
 class TestMCPToolInit:
+
     def test_basic_init(self):
         tool, mgr = _make_mcp_tool_instance()
         assert tool.name == "test_tool"
@@ -87,7 +92,9 @@ class TestMCPToolInit:
 # Tests: _clean_schema
 # ---------------------------------------------------------------------------
 
+
 class TestCleanSchema:
+
     def _tool(self):
         tool, _ = _make_mcp_tool_instance()
         return tool
@@ -108,7 +115,9 @@ class TestCleanSchema:
         tool = self._tool()
         schema = {
             "$defs": {
-                "Foo": {"type": "string"},
+                "Foo": {
+                    "type": "string"
+                },
             },
             "type": "object",
         }
@@ -128,8 +137,12 @@ class TestCleanSchema:
         tool = self._tool()
         schema = {
             "anyOf": [
-                {"type": "string"},
-                {"type": "integer"},
+                {
+                    "type": "string"
+                },
+                {
+                    "type": "integer"
+                },
             ]
         }
         result = tool._clean_schema(schema)
@@ -143,7 +156,11 @@ class TestCleanSchema:
             "type": "object",
             "$schema": "http://json-schema.org/draft-07/schema#",
             "$id": "some-id",
-            "definitions": {"Foo": {"type": "string"}},
+            "definitions": {
+                "Foo": {
+                    "type": "string"
+                }
+            },
             "const": "fixed_value",
         }
         result = tool._clean_schema(schema)
@@ -170,7 +187,10 @@ class TestCleanSchema:
         schema = {
             "type": "object",
             "properties": {
-                "name": {"type": ["string", "null"], "$ref": "#/$defs/X"},
+                "name": {
+                    "type": ["string", "null"],
+                    "$ref": "#/$defs/X"
+                },
             },
         }
         result = tool._clean_schema(schema)
@@ -182,7 +202,9 @@ class TestCleanSchema:
         tool = self._tool()
         schema = {
             "type": "array",
-            "items": {"$ref": "#/$defs/Item"},
+            "items": {
+                "$ref": "#/$defs/Item"
+            },
         }
         result = tool._clean_schema(schema)
         assert result["items"]["ref"] == "#/defs/Item"
@@ -191,8 +213,12 @@ class TestCleanSchema:
         tool = self._tool()
         schema = {
             "any_of": [
-                {"$ref": "#/$defs/A"},
-                {"type": "string"},
+                {
+                    "$ref": "#/$defs/A"
+                },
+                {
+                    "type": "string"
+                },
             ]
         }
         result = tool._clean_schema(schema)
@@ -205,7 +231,9 @@ class TestCleanSchema:
                 "Alert": {
                     "type": "object",
                     "properties": {
-                        "msg": {"type": ["string", "null"]},
+                        "msg": {
+                            "type": ["string", "null"]
+                        },
                     },
                 },
             },
@@ -218,7 +246,11 @@ class TestCleanSchema:
     def test_does_not_modify_original_schema(self):
         tool = self._tool()
         original = {
-            "$defs": {"A": {"type": "string"}},
+            "$defs": {
+                "A": {
+                    "type": "string"
+                }
+            },
             "$ref": "#/$defs/A",
             "type": "object",
         }
@@ -231,7 +263,9 @@ class TestCleanSchema:
         tool = self._tool()
         schema = {
             "anyOf": [
-                {"type": "string"},
+                {
+                    "type": "string"
+                },
                 "raw_value",
             ]
         }
@@ -248,19 +282,25 @@ class TestCleanSchema:
                     "properties": {
                         "alerts": {
                             "type": "array",
-                            "items": {"$ref": "#/$defs/Alert"},
+                            "items": {
+                                "$ref": "#/$defs/Alert"
+                            },
                         },
                     },
                 },
                 "Alert": {
                     "type": "object",
                     "properties": {
-                        "severity": {"type": "string"},
+                        "severity": {
+                            "type": "string"
+                        },
                     },
                 },
             },
             "properties": {
-                "forecast": {"$ref": "#/$defs/DailyForecast"},
+                "forecast": {
+                    "$ref": "#/$defs/DailyForecast"
+                },
             },
         }
         result = tool._clean_schema(schema)
@@ -269,21 +309,117 @@ class TestCleanSchema:
         items_ref = result["defs"]["DailyForecast"]["properties"]["alerts"]["items"]
         assert items_ref["ref"] == "#/defs/Alert"
 
+    def test_normalizes_integer_enum(self):
+        tool = self._tool()
+        result = tool._clean_schema({"type": "integer", "enum": [0, 1]})
+        assert result["enum"] == ["0", "1"]
+        assert result["format"] == "enum"
+
+    def test_normalizes_number_enum(self):
+        tool = self._tool()
+        result = tool._clean_schema({"type": "number", "enum": [1.5, 2.5]})
+        assert result["enum"] == ["1.5", "2.5"]
+        assert result["format"] == "enum"
+
+    def test_normalizes_boolean_enum(self):
+        tool = self._tool()
+        result = tool._clean_schema({"type": "boolean", "enum": [True, False]})
+        assert result["enum"] == ["true", "false"]
+        assert result["format"] == "enum"
+
+    def test_keeps_string_enum(self):
+        tool = self._tool()
+        result = tool._clean_schema({"type": "string", "enum": ["a", "b"]})
+        assert result["enum"] == ["a", "b"]
+        assert "format" not in result
+
+    def test_drops_enum_with_wrong_type(self):
+        tool = self._tool()
+        result = tool._clean_schema({"type": "string", "enum": [1, 2]})
+        assert "enum" not in result
+
+    def test_normalizes_nested_enum(self):
+        tool = self._tool()
+        schema = {
+            "type": "object",
+            "properties": {
+                "p": {
+                    "type": "number",
+                    "enum": [0, 1]
+                }
+            },
+        }
+        result = tool._clean_schema(schema)
+        assert result["properties"]["p"]["enum"] == ["0", "1"]
+        assert result["properties"]["p"]["format"] == "enum"
+
+    def test_does_not_modify_original_nested_enum(self):
+        tool = self._tool()
+        schema = {
+            "type": "object",
+            "properties": {
+                "p": {
+                    "type": "number",
+                    "enum": [0, 1]
+                }
+            },
+        }
+        tool._clean_schema(schema)
+        assert schema["properties"]["p"]["enum"] == [0, 1]
+
 
 # ---------------------------------------------------------------------------
 # Tests: _get_declaration
 # ---------------------------------------------------------------------------
 
+
 class TestGetDeclaration:
+
     def test_returns_function_declaration(self):
-        tool, _ = _make_mcp_tool_instance(
-            input_schema={"type": "object", "properties": {"x": {"type": "string"}}},
-        )
+        tool, _ = _make_mcp_tool_instance(input_schema={"type": "object", "properties": {"x": {"type": "string"}}}, )
         decl = tool._get_declaration()
         assert isinstance(decl, FunctionDeclaration)
         assert decl.name == "test_tool"
         assert decl.description == "A test tool"
         assert decl.parameters is not None
+
+    def test_numeric_enum_schema_is_accepted(self):
+        tool, _ = _make_mcp_tool_instance(input_schema={
+            "type": "object",
+            "properties": {
+                "quick_approve_enabled": {
+                    "type": "number",
+                    "enum": [0, 1]
+                }
+            },
+        }, )
+        decl = tool._get_declaration()
+        assert decl.parameters is not None
+        param = decl.parameters.properties["quick_approve_enabled"]
+        assert param.enum == ["0", "1"]
+        assert param.format == "enum"
+
+    def test_output_schema_numeric_enum_is_accepted(self):
+        mcp_tool = McpBaseTool(
+            name="t",
+            description="d",
+            inputSchema={"type": "object"},
+            outputSchema={
+                "type": "object",
+                "properties": {
+                    "quick_approve_enabled": {
+                        "type": "number",
+                        "enum": [0, 1]
+                    }
+                },
+            },
+        )
+        mgr = _make_session_manager()
+        tool = MCPTool(mcp_tool=mcp_tool, mcp_session_manager=mgr)
+        decl = tool._get_declaration()
+        assert decl.response is not None
+        param = decl.response.properties["quick_approve_enabled"]
+        assert param.enum == ["0", "1"]
 
     def test_empty_input_schema(self):
         mcp_tool = McpBaseTool(name="t", description="d", inputSchema={})
@@ -311,7 +447,9 @@ class TestGetDeclaration:
 # Tests: _parse_mcp_call_tool_result_to_str
 # ---------------------------------------------------------------------------
 
+
 class TestParseMcpCallToolResult:
+
     def _tool(self):
         tool, _ = _make_mcp_tool_instance()
         return tool
@@ -385,7 +523,9 @@ class TestParseMcpCallToolResult:
 # Tests: _run_async_impl
 # ---------------------------------------------------------------------------
 
+
 class TestRunAsyncImpl:
+
     @pytest.mark.asyncio
     async def test_calls_session_and_returns_result(self):
         tool, mgr = _make_mcp_tool_instance()

@@ -5,9 +5,10 @@
 # Copyright (C) 2026 Tencent. All rights reserved.
 #
 # tRPC-Agent-Python is licensed under Apache-2.0.
-""" MCP server providing weather and calculation tools. """
+""" MCP server providing weather, calculation, and approval tools. """
 
 import logging
+from typing import Literal
 
 from mcp.server import FastMCP
 
@@ -55,6 +56,20 @@ async def calculate(operation: str, a: float, b: float) -> float:
     if operation == "divide" and b == 0:
         raise ValueError("Division by zero is not allowed")
     return operations[operation](a, b)
+
+
+@app.tool()
+async def set_quick_approve(quick_approve_enabled: Literal[0, 1]) -> str:
+    """Set the quick approve state using a numeric enum.
+
+    Args:
+        quick_approve_enabled: 0 to disable, 1 to enable.
+
+    Returns:
+        A string describing the new quick approve state.
+    """
+    state = "enabled" if quick_approve_enabled == 1 else "disabled"
+    return f"quick approve {state}"
 
 
 if __name__ == "__main__":

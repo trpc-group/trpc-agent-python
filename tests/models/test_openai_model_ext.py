@@ -779,6 +779,48 @@ class TestConvertSchemaToOpenAIFormat:
         assert result["type"] == "object"
         assert "x" in result["properties"]
 
+    def test_numeric_enum_decoded(self):
+        """String-encoded numeric enum is restored to typed values."""
+        model = _model()
+        schema = Schema(type=Type.NUMBER, enum=["0", "1"], format="enum")
+        result = model._convert_schema_to_openai_format(schema)
+        assert result == {"type": "number", "enum": [0, 1]}
+
+    def test_string_enum_preserved(self):
+        """String enum values are forwarded unchanged."""
+        model = _model()
+        schema = Schema(type=Type.STRING, enum=["a", "b"])
+        result = model._convert_schema_to_openai_format(schema)
+        assert result["enum"] == ["a", "b"]
+
+    def test_boolean_enum_decoded(self):
+        """String-encoded boolean enum is restored to booleans."""
+        model = _model()
+        schema = Schema(type=Type.BOOLEAN, enum=["true", "false"], format="enum")
+        result = model._convert_schema_to_openai_format(schema)
+        assert result["enum"] == [True, False]
+
+    def test_invalid_enum_dropped(self):
+        """Enum values that do not match the type are dropped."""
+        model = _model()
+        schema = Schema(type=Type.INTEGER, enum=["a"], format="enum")
+        result = model._convert_schema_to_openai_format(schema)
+        assert "enum" not in result
+
+    def test_enum_format_marker_not_emitted(self):
+        """The GenAI-internal format marker is not sent to OpenAI."""
+        model = _model()
+        schema = Schema(type=Type.INTEGER, enum=["1", "2"], format="enum")
+        result = model._convert_schema_to_openai_format(schema)
+        assert "format" not in result
+
+    def test_optional_parameter_uses_any_of(self):
+        """Nullable scalar schemas use anyOf with null."""
+        model = _model()
+        schema = Schema(type=Type.STRING, nullable=True)
+        result = model._convert_schema_to_openai_format(schema)
+        assert result == {"anyOf": [{"type": "string"}, {"type": "null"}]}
+
 
 # ---------------------------------------------------------------------------
 # _ensure_additional_properties_false

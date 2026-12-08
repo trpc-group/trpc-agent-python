@@ -6,7 +6,8 @@
 
 - **协议化工具接入**：通过 MCP 协议连接工具服务，而非在 Agent 内硬编码工具
 - **多 transport 支持**：内置 `stdio`、`sse`、`streamable-http` 三种接入模式
-- **示例服务可独立运行**：`mcp_server.py` 提供天气查询与计算工具
+- **示例服务可独立运行**：`mcp_server.py` 提供天气查询、计算和数字 enum 演示工具
+- **数字 enum 覆盖**：`set_quick_approve` 使用 `Literal[0, 1]`，验证 MCP schema 到模型请求的 enum 类型转换
 - **端到端可观测**：日志展示“用户问题 -> MCP 工具调用 -> 工具返回 -> 生成回答”
 
 ## Agent 层级结构说明
@@ -20,7 +21,8 @@ mcp_assistant (LlmAgent)
     └── StdioMCPToolset (default)
         └── mcp_server.py
             ├── get_weather(location)
-            └── calculate(operation, a, b)
+            ├── calculate(operation, a, b)
+            └── set_quick_approve(quick_approve_enabled: Literal[0, 1])
 ```
 
 关键文件：
@@ -39,8 +41,11 @@ mcp_assistant (LlmAgent)
 
 ### 2) MCP Server 工具实现
 
-- `mcp_server.py` 通过 `FastMCP` 暴露 `get_weather` 和 `calculate`
+- `mcp_server.py` 通过 `FastMCP` 暴露 `get_weather`、`calculate` 和 `set_quick_approve`
 - 返回值被框架包装为工具响应并传回 LLM
+- `set_quick_approve` 使用 `Literal[0, 1]`，FastMCP 生成的 `inputSchema` 是
+  `{"type": "integer", "enum": [0, 1]}`；`MCPTool` 会把它编码成 GenAI Schema 能接受的
+  字符串 enum，OpenAI 适配器再按 `type` 还原成数字，验证跨协议枚举类型不丢失
 
 ### 3) 运行入口事件打印
 
@@ -104,16 +109,23 @@ The weather in Shanghai is currently cloudy with a temperature of 18°C and 65% 
 📊 [Tool Result: {'result': '25.0'}]
 100 divided by 4 is 25.0.
 ----------------------------------------
+🆔 Session ID: 0f0e780e...
+📝 User: Enable quick approve by calling set_quick_approve with quick_approve_enabled=1
+🔧 [Invoke Tool: set_quick_approve({'quick_approve_enabled': 1})]
+📊 [Tool Result: {'result': 'quick approve enabled'}]
+Quick approve has been successfully enabled. ✅
+----------------------------------------
 ```
 
 ## 结果分析（是否符合要求）
 
 结论：**符合本示例测试要求**。
 
-- **工具路由正确**：天气问题命中 `get_weather`，计算问题命中 `calculate`
+- **工具路由正确**：天气问题命中 `get_weather`，计算问题命中 `calculate`，开关问题命中 `set_quick_approve`
 - **参数传递正确**：调用参数与用户问题一致（如 `multiply 15 * 3.5`、`divide 100 / 4`）
+- **数字 enum 正确**：`set_quick_approve` 的 `quick_approve_enabled` 收到的是数字 `1`，不是字符串
 - **结果消费正确**：模型回答与工具返回值一致，形成自然语言输出
-- **多轮稳定性正常**：连续 4 轮均完成“调用 -> 返回 -> 回答”闭环
+- **多轮稳定性正常**：连续 5 轮均完成“调用 -> 返回 -> 回答”闭环
 
 ## 特有说明
 
@@ -150,6 +162,18 @@ app.run(transport="streamable-http")
 
 Step 2：在 `agent/agent.py` 使用 `StreamableHttpMCPToolset`。  
 Step 3：先启动 `mcp_server.py`，再运行 `run_agent.py`。
+
+### 数字 enum 工具（set_quick_approve）
+
+`Literal[0, 1]` 经 FastMCP 生成的 `inputSchema` 是：
+
+```json
+{"type": "integer", "enum": [0, 1]}
+```
+
+`MCPTool` 构造 declaration 时会编码成 GenAI Schema 能接受的 `enum: ["0", "1"]` +
+`format: "enum"`，OpenAI 适配器再按 `type: "integer"` 还原成 `[0, 1]`。这样模型看到的
+是数字枚举，调用参数也是数字，不会因为 GenAI Schema 只接受字符串 enum 而失败。
 
 ### FAQ：AnyIO cancel scope 报错
 
