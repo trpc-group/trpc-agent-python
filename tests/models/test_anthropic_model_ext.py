@@ -336,6 +336,58 @@ class TestFunctionDeclarationToToolParam:
         assert "a" in result["input_schema"]["properties"]
         assert result["input_schema"]["required"] == ["a"]
 
+    def test_numeric_enum_decoded(self):
+        """String-encoded numeric enum is restored to typed values."""
+        model = _model()
+        decl = FunctionDeclaration(
+            name="fn",
+            description="d",
+            parameters=Schema(
+                type=Type.OBJECT,
+                properties={
+                    "quick": Schema(type=Type.NUMBER, enum=["0", "1"], format="enum"),
+                },
+            ),
+        )
+        result = model._function_declaration_to_tool_param(decl)
+        quick = result["input_schema"]["properties"]["quick"]
+        assert quick["enum"] == [0, 1]
+        assert "format" not in quick
+
+    def test_string_enum_preserved(self):
+        """String enum values are forwarded unchanged."""
+        model = _model()
+        decl = FunctionDeclaration(
+            name="fn",
+            description="d",
+            parameters=Schema(
+                type=Type.OBJECT,
+                properties={
+                    "mode": Schema(type=Type.STRING, enum=["fast", "slow"]),
+                },
+            ),
+        )
+        result = model._function_declaration_to_tool_param(decl)
+        mode = result["input_schema"]["properties"]["mode"]
+        assert mode["enum"] == ["fast", "slow"]
+
+    def test_optional_parameter_uses_any_of(self):
+        """Nullable scalar schemas use anyOf with null."""
+        model = _model()
+        decl = FunctionDeclaration(
+            name="fn",
+            description="d",
+            parameters=Schema(
+                type=Type.OBJECT,
+                properties={
+                    "query": Schema(type=Type.STRING, nullable=True),
+                },
+            ),
+        )
+        result = model._function_declaration_to_tool_param(decl)
+        query = result["input_schema"]["properties"]["query"]
+        assert query == {"anyOf": [{"type": "string"}, {"type": "null"}]}
+
     def test_no_parameters(self):
         """Works with no parameters at all."""
         model = _model()

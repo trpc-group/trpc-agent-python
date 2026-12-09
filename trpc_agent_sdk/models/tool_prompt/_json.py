@@ -15,6 +15,7 @@ from typing_extensions import override
 
 from trpc_agent_sdk.types import FunctionCall
 from trpc_agent_sdk.types import Tool
+from trpc_agent_sdk.utils import genai_schema_to_json_schema
 from trpc_agent_sdk.utils import json_loads_repair
 
 from ._base import ToolPrompt
@@ -90,46 +91,7 @@ class JsonToolPrompt(ToolPrompt):
         Returns:
             Dictionary representing the schema in JSON format
         """
-        if not schema:
-            return {"type": "object", "properties": {}}
-
-        result = {}
-
-        # Handle type
-        if hasattr(schema, "type") and schema.type:
-            if hasattr(schema.type, "value"):
-                result["type"] = schema.type.value.lower()
-            else:
-                result["type"] = str(schema.type).lower()
-        else:
-            result["type"] = "object"
-
-        # Handle properties
-        if hasattr(schema, "properties") and schema.properties:
-            result["properties"] = {}
-            for prop_name, prop_schema in schema.properties.items():
-                result["properties"][prop_name] = self._convert_schema_to_json(prop_schema)
-        else:
-            if result.get("type") == "object":
-                result["properties"] = {}
-
-        # Handle description
-        if hasattr(schema, "description") and schema.description:
-            result["description"] = schema.description
-
-        # Handle required fields
-        if hasattr(schema, "required") and schema.required:
-            result["required"] = schema.required
-
-        # Handle items for arrays
-        if hasattr(schema, "items") and schema.items:
-            result["items"] = self._convert_schema_to_json(schema.items)
-
-        # Handle additional properties
-        if hasattr(schema, "additional_properties") and schema.additional_properties is not None:
-            result["additionalProperties"] = schema.additional_properties
-
-        return result
+        return genai_schema_to_json_schema(schema)
 
     @override
     def parse_function(self, content: str) -> List[FunctionCall]:

@@ -42,6 +42,7 @@ from trpc_agent_sdk.types import GenerateContentResponseUsageMetadata
 from trpc_agent_sdk.types import Part
 from trpc_agent_sdk.types import Schema
 from trpc_agent_sdk.types import Tool
+from trpc_agent_sdk.utils import genai_schema_to_json_schema
 from trpc_agent_sdk.utils import json_loads_repair
 
 from . import _constants as const
@@ -1964,50 +1965,7 @@ class OpenAIModel(LLMModel):
         Returns:
             OpenAI-formatted parameters dictionary
         """
-        if not schema:
-            # Return proper OpenAI format structure for empty schema
-            return {"type": "object", "properties": {}}
-
-        result = {}
-
-        # Handle type
-        if schema.type:
-            # Convert Google GenAI Type enum to string
-            if hasattr(schema.type, "value"):
-                result["type"] = schema.type.value.lower()
-            else:
-                result["type"] = str(schema.type).lower()
-        else:
-            # Default to object type if not specified
-            result["type"] = "object"
-
-        # Handle properties
-        if schema.properties:
-            result["properties"] = {}
-            for prop_name, prop_schema in schema.properties.items():
-                result["properties"][prop_name] = self._convert_schema_to_openai_format(prop_schema)
-        else:
-            # Ensure properties field exists for object type
-            if result.get("type") == "object":
-                result["properties"] = {}
-
-        # Handle description
-        if schema.description:
-            result["description"] = schema.description
-
-        # Handle required fields
-        if schema.required:
-            result["required"] = schema.required
-
-        # Handle items for arrays
-        if schema.items:
-            result["items"] = self._convert_schema_to_openai_format(schema.items)
-
-        # Handle additional properties
-        if schema.additional_properties is not None:
-            result["additionalProperties"] = schema.additional_properties
-
-        return result
+        return genai_schema_to_json_schema(schema)
 
     def _ensure_additional_properties_false(self, schema: Dict[str, Any]) -> Dict[str, Any]:
         """Recursively ensure all object types in JSON Schema have additionalProperties: false.
