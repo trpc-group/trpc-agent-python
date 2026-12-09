@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.2.3](https://github.com/trpc-group/trpc-agent-python/releases/tag/v1.2.3) (2026-12-09)
+
+### Bug Fixes
+
+* MCP: Fixed agent execution failures when MCP tool definitions declare non-string enum values. Integer and boolean enum values are now converted to `genai.Schema` correctly, and enum types are preserved when MCP tools are converted into LLM tool schemas. ([#386](https://github.com/trpc-group/trpc-agent-python/pull/386))
+
+### Internal
+
+* Added regression coverage for MCP tool schema conversion across OpenAI, Anthropic, JSON/XML tool prompts, CodeAct, and Tool Search paths.
+
 ## [1.2.2](https://github.com/trpc-group/trpc-agent-python/releases/tag/v1.2.2) (2026-11-26)
 
 ### Features
