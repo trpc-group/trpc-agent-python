@@ -597,9 +597,58 @@ class OpenAIModel(LLMModel):
                 sig.encode("utf-8") if isinstance(sig, str) else sig,
             )
 
+    def _request_thinking_state(self, request: LlmRequest) -> Optional[bool]:
+        """Whether the caller turned thinking on, off, or left it alone.
+
+        Returns ``True`` for explicitly on, ``False`` for explicitly off and
+        ``None`` when nothing is configured, which leaves the provider default
+        in charge (DeepSeek keeps thinking on). With ``thinking_config`` set the
+        DeepSeek adapter rewrites ``extra_body.thinking`` from it, so that pair
+        decides on its own; otherwise the spellings that reach the wire are
+        ``extra_body.thinking.type`` (DeepSeek),
+        ``chat_template_kwargs.thinking`` / ``enable_thinking`` (vLLM, SGLang)
+        and a top-level ``enable_thinking`` (DashScope). Spellings that
+        disagree resolve to off.
+        """
+        config = request.config
+        thinking_config = config.thinking_config if config else None
+        if thinking_config:
+            return bool(thinking_config.include_thoughts and thinking_config.thinking_budget != 0)
+
+        http_options = config.http_options if config else None
+        extra_body = (http_options.extra_body if http_options else None) or {}
+        template_kwargs = extra_body.get("chat_template_kwargs") or {}
+
+        states: List[bool] = []
+        thinking_type = (extra_body.get("thinking") or {}).get("type")
+        if thinking_type == "enabled":
+            states.append(True)
+        elif thinking_type == "disabled":
+            states.append(False)
+        for toggle in (
+                template_kwargs.get("thinking"),
+                template_kwargs.get("enable_thinking"),
+                extra_body.get("enable_thinking"),
+        ):
+            if toggle is True or toggle is False:
+                states.append(toggle)
+
+        if not states:
+            return None
+        return all(states)
+
     def _format_messages(self, request: LlmRequest) -> List[Dict[str, Any]]:
         """Format contents for OpenAI API as messages."""
         formatted_messages = []
+
+        # The Responses API replays reasoning through reasoning items instead, so
+        # only chat completions carry reasoning_content back. Reasoning the model
+        # produced is replayed unless the caller explicitly turned thinking off;
+        # the empty field for turns without reasoning is only needed once the
+        # caller explicitly turned thinking on.
+        thinking_state = self._request_thinking_state(request)
+        preserve_reasoning = not self.use_responses_api and thinking_state is not False
+        backfill_reasoning = preserve_reasoning and thinking_state is True
 
         # Add system message if provided in config
         system_text = ""
@@ -646,8 +695,6 @@ class OpenAIModel(LLMModel):
             if all(conditions_iter):
                 # Simple text message
                 message = {const.ROLE: role, const.CONTENT: parts[0].text}
-                if self._adapter.should_backfill_reasoning_content(role, message):
-                    message[const.REASONING_CONTENT] = ""
                 formatted_messages.append(message)
             else:
                 # Complex message with multiple parts or function calls/responses
@@ -670,9 +717,9 @@ class OpenAIModel(LLMModel):
                                     responses_input_items.append(reasoning_item)
                             except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
                                 logger.warning("Ignoring invalid Responses reasoning item metadata")
-                        # Reasoning is stripped by default, but some providers
-                        # (e.g. Hunyuan hy3) require it to be replayed.
-                        if part.text and self._adapter.should_preserve_reasoning_content():
+                        # Reasoning is replayed on chat completions, on assistant
+                        # turns only: thought parts never come from the caller.
+                        if part.text and preserve_reasoning and role == const.ASSISTANT:
                             reasoning_parts.append(part.text)
                         continue
                     if part.text:
@@ -760,8 +807,9 @@ class OpenAIModel(LLMModel):
                         }
                         formatted_messages.append(tool_message)
 
-                # Create the main message (assistant/user) if it has content or tool calls
-                if text_parts or image_parts or tool_calls:
+                # Create the main message (assistant/user) if it has content, tool calls
+                # or reasoning that has to be replayed
+                if text_parts or image_parts or tool_calls or reasoning_parts:
                     message: dict = {const.ROLE: role}
 
                     # Handle content based on what we have
@@ -787,9 +835,12 @@ class OpenAIModel(LLMModel):
                     if tool_calls and not self.add_tools_to_prompt:
                         message[const.TOOL_CALLS] = tool_calls
 
-                    if reasoning_parts and self._adapter.should_preserve_reasoning_content():
+                    if reasoning_parts:
                         message[const.REASONING_CONTENT] = "".join(reasoning_parts)
-                    elif self._adapter.should_backfill_reasoning_content(role, message):
+                    elif backfill_reasoning and role == const.ASSISTANT:
+                        # Thinking providers want the field on every assistant
+                        # message, including turns the model answered without
+                        # reasoning.
                         message[const.REASONING_CONTENT] = ""
 
                     if responses_input_items:
