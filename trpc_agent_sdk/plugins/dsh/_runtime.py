@@ -17,6 +17,8 @@ import yaml
 
 from deepseek_harness import HarnessConfig
 
+from trpc_agent_sdk.log import logger
+
 from ._client import DshClient
 from ._config import DSHConfig
 from ._config import _MANAGED_PROVIDERS
@@ -28,6 +30,7 @@ from ._protocol import Frame
 from ._protocol import SESSION_EVENT_METHOD
 from ._protocol import SESSION_STATUS_METHOD
 from ._protocol import TRANSPORT_CLOSED_METHOD
+from ._protocol import TRPC_CANCEL_HANDLER
 from ._protocol import TRPC_JSONL_HANDLER
 from ._protocol import TRPC_PROMPT_HANDLER
 from ._protocol import StatusFrame
@@ -172,6 +175,42 @@ class DSHRuntime:
 
             if turn_error is not None:
                 raise RuntimeError(f"DSH turn failed: {turn_error}")
+
+    async def cancel(self, session_id: str) -> bool | None:
+        """Ask the DSH server to abort the in-flight turn of one session.
+
+        The request only delivers the abort signal; DSH settles the turn on its
+        own and reports ``session.status idle`` like any other turn, so the
+        caller keeps consuming notifications until then. The response carries
+        ``accepted``: ``True`` means DSH accepted the request, ``False`` means
+        the run has already settled, and ``None`` is returned when the request
+        failed. A failed request is logged and otherwise ignored: the turn then
+        ends on its own.
+        """
+
+        if self._client is None:
+            raise RuntimeError("DSHRuntime is not initialized")
+        try:
+            result = await self._client.request(
+                TRPC_CANCEL_HANDLER,
+                {"sessionId": session_id},
+                timeout_seconds=self.dsh_conf.request_timeout_seconds,
+            )
+        except Exception:  # pylint: disable=broad-except
+            logger.warning(
+                "Failed to request DSH cancellation for session %s",
+                session_id,
+                exc_info=True,
+            )
+            return None
+        accepted = result.get("accepted")
+        if isinstance(accepted, bool):
+            return accepted
+        logger.warning(
+            "DSH cancellation response for session %s must contain a boolean accepted field",
+            session_id,
+        )
+        return None
 
     async def get_jsonl(self, session_id: str) -> str:
         if self.custom_persistent:

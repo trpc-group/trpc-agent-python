@@ -23,6 +23,7 @@ from pydantic import PrivateAttr
 from trpc_agent_sdk.agents import BaseAgent
 from trpc_agent_sdk.context import InvocationContext
 from trpc_agent_sdk.events import Event
+from trpc_agent_sdk.exceptions import RunCancelledException
 from trpc_agent_sdk.log import logger
 from trpc_agent_sdk.sessions import session_key
 from trpc_agent_sdk.types import Content
@@ -151,20 +152,38 @@ class DSHAgent(BaseAgent):
         if runtime is None:
             raise RuntimeError("DSHAgent is not initialized; call init() first")
 
+        await ctx.raise_if_cancelled()
         run_input = await self._prepare_run(ctx)
         converter = _EventConverter(
             invocation_id=ctx.invocation_id,
             author=self.name,
             branch=ctx.branch,
         )
+        cancel_event = await ctx.get_cancel_event()
 
+        cancelled = False
+        cancel_sent = False
         try:
             async for frame in runtime.run(run_input):
                 event = converter.convert(frame)
                 if event is not None:
                     yield event
+                # Cancellation checkpoint: one frame at a time, like the
+                # built-in agents. The first frame that arrives after the
+                # cancel signal carries the request to DSH; the turn then
+                # settles on its own and the loop ends at session.status idle.
+                # DSH may already have settled the turn while Python is still
+                # draining queued frames, so only an accepted request flips
+                # ``cancelled``; a settled run completes normally.
+                if not cancel_sent and cancel_event is not None and cancel_event.is_set():
+                    cancel_sent = True
+                    accepted = await runtime.cancel(run_input.session_id)
+                    if accepted is True:
+                        cancelled = True
         except Exception:
-            # Turn errors still persist the snapshot before the exception escapes.
+            # Turn errors and cancellation both persist the snapshot before
+            # the exception escapes. A cancelled turn is fully recorded on the
+            # DSH side, so the next turn resumes from the aborted turn.
             state_event = await self._final_state_event(ctx, runtime, run_input.session_id)
             if state_event is not None:
                 yield state_event
@@ -173,6 +192,8 @@ class DSHAgent(BaseAgent):
         state_event = await self._final_state_event(ctx, runtime, run_input.session_id)
         if state_event is not None:
             yield state_event
+        if cancelled:
+            raise RunCancelledException(f"DSH run for session {run_input.session_id} was cancelled")
 
     async def _final_state_event(
         self,

@@ -4,6 +4,8 @@
 #
 # tRPC-Agent-Python is licensed under Apache-2.0.
 
+import asyncio
+
 import yaml
 
 import pytest
@@ -11,6 +13,7 @@ import pytest
 from trpc_agent_sdk.plugins.dsh import DSHConfig
 from trpc_agent_sdk.plugins.dsh import DSHModel
 from trpc_agent_sdk.plugins.dsh._protocol import EventFrame
+from trpc_agent_sdk.plugins.dsh._protocol import TRPC_CANCEL_HANDLER
 from trpc_agent_sdk.plugins.dsh._runtime import DSHRuntime
 
 
@@ -248,3 +251,81 @@ def test_turn_error_ignores_normal_events(tmp_path):
         }},
     )) is None
     assert runtime._turn_error(EventFrame(event_type="assistant/message", data={})) is None
+
+
+class _RecordingClient:
+
+    def __init__(self, error=None, result=None):
+        self.requests = []
+        self.error = error
+        self.result = {"accepted": True} if result is None else result
+
+    async def request(self, method, params, *, timeout_seconds=None):
+        self.requests.append((method, params, timeout_seconds))
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+def test_cancel_sends_trpc_cancel(tmp_path):
+
+    async def scenario():
+        runtime = _runtime(tmp_path)
+        client = _RecordingClient()
+        runtime._client = client
+
+        result = await runtime.cancel("session:demo:u1:s1")
+
+        assert result is True
+        assert client.requests == [(TRPC_CANCEL_HANDLER, {"sessionId": "session:demo:u1:s1"}, None)]
+
+    asyncio.run(scenario())
+
+
+def test_cancel_returns_rejected_when_run_already_settled(tmp_path):
+
+    async def scenario():
+        runtime = _runtime(tmp_path)
+        client = _RecordingClient(result={"accepted": False})
+        runtime._client = client
+
+        assert await runtime.cancel("session:demo:u1:s1") is False
+
+    asyncio.run(scenario())
+
+
+def test_cancel_returns_none_for_malformed_response(tmp_path):
+
+    async def scenario():
+        runtime = _runtime(tmp_path)
+        client = _RecordingClient(result={"accepted": "yes"})
+        runtime._client = client
+
+        assert await runtime.cancel("session:demo:u1:s1") is None
+
+    asyncio.run(scenario())
+
+
+def test_cancel_requires_initialized_runtime(tmp_path):
+
+    async def scenario():
+        with pytest.raises(RuntimeError, match="not initialized"):
+            await _runtime(tmp_path).cancel("session:demo:u1:s1")
+
+    asyncio.run(scenario())
+
+
+def test_cancel_logs_request_failure(tmp_path):
+
+    async def scenario():
+        runtime = _runtime(tmp_path)
+        client = _RecordingClient(error=RuntimeError("transport closed"))
+        runtime._client = client
+
+        # The turn then ends on its own, so a failed request must not escape.
+        result = await runtime.cancel("session:demo:u1:s1")
+
+        assert result is None
+        assert client.requests == [(TRPC_CANCEL_HANDLER, {"sessionId": "session:demo:u1:s1"}, None)]
+
+    asyncio.run(scenario())

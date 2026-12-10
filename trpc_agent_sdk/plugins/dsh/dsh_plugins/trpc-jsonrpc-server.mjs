@@ -8,6 +8,7 @@
  *                           reasoningEffort?, maxTokens? } -> { serverInfo }
  *   session/trpc-prompt   { sessionId, contentBlocks,
  *                           cwd?, meta, jsonl? }        -> { messageId }
+ *   session/trpc-cancel   { sessionId }                 -> { accepted }
  *   session/trpc-jsonl    { sessionId }                 -> { jsonl }
  *   shutdown                                          -> {}
  *
@@ -25,6 +26,12 @@
  * `session.status` notifications. `session/trpc-prompt` itself only returns
  * the receipt; completion is `session.status: idle`. `session/trpc-jsonl`
  * returns the final JSONL and clears the in-memory backend record.
+ *
+ * `session/trpc-cancel` aborts the in-flight turn through `agent.cancel()`.
+ * It only delivers the signal: DSH settles the turn on its own, appends
+ * `turn/end` with an `aborted` reason, and reports `agent/status: idle`, so
+ * the cancelled turn still ends with the usual idle notification and can be
+ * fetched through `session/trpc-jsonl` like any other turn.
  *
  * @module trpc-jsonrpc-server
  */
@@ -307,6 +314,25 @@ class TrpcJsonRpcServer {
     }
   }
 
+  cancel(params = {}) {
+    const sessionId = params.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
+      throw new TypeError('session/trpc-cancel requires a non-empty sessionId')
+    }
+    const run = this.runs.get(sessionId)
+    if (run === undefined || !run.started) {
+      // The turn already settled (or has not started yet): nothing to abort.
+      return { accepted: false }
+    }
+    // `agent.cancel()` clears the inbox and aborts the running phase, so the
+    // turn stops at the next abort check and DSH appends `turn/end` with an
+    // `aborted` reason. It returns synchronously; settlement is observed
+    // through `agent/status: idle`. `keepInbox` is deliberately not used: a
+    // retained message would wake the agent into another turn after the abort.
+    run.agent.cancel({ kind: 'user' })
+    return { accepted: true }
+  }
+
   finish(sessionId) {
     const run = this.runs.get(sessionId)
     if (run === undefined || !run.started) {
@@ -348,6 +374,7 @@ class TrpcJsonRpcServer {
     switch (method) {
       case 'initialize': return this.initialize(params)
       case 'session/trpc-prompt': return this.prompt(params)
+      case 'session/trpc-cancel': return this.cancel(params)
       case 'session/trpc-jsonl': return this.getJsonl(params)
       case 'shutdown': return this.shutdown()
       default: throw new Error(`unknown tRPC DSH runtime method: ${method}`)
