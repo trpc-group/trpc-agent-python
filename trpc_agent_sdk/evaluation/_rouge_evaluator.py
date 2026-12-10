@@ -117,10 +117,16 @@ class RougeEvaluator(Evaluator):
             Evaluation result with Rouge-1 scores
 
         Raises:
-            ValueError: If expected_invocations is not provided
+            ValueError: If expected_invocations is not provided or only one side has invocations.
         """
         if expected_invocations is None:
             raise ValueError("expected_invocations is required for Rouge evaluation")
+
+        if not actual_invocations and not expected_invocations:
+            return EvaluationResult()
+        if not actual_invocations or not expected_invocations:
+            raise ValueError("ROUGE requires invocations on both sides "
+                             f"(actual={len(actual_invocations)}, expected={len(expected_invocations)})")
 
         per_invocation_results = []
 
