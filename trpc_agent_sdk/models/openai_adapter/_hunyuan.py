@@ -90,14 +90,9 @@ class HunyuanHy3Adapter(OpenAIAdapter):
 
     Unlike hy3-preview, hy3 supports native OpenAI function calling, so it does
     not use the prompt-injected XML tool-call format and must not require
-    ``add_tools_to_prompt``. It only needs the Hunyuan reasoning quirks: the
-    model's previous reasoning_content must be replayed in the request instead
-    of being stripped, and ``thought_signature`` (a Gemini-only concept) is
-    disabled.
+    ``add_tools_to_prompt``. The only quirk left is ``thought_signature`` (a
+    Gemini-only concept), which is disabled.
     """
-
-    def should_preserve_reasoning_content(self) -> bool:
-        return True
 
     def should_include_thought_signature(self) -> bool:
         return False
