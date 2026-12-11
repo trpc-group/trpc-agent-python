@@ -349,3 +349,61 @@ class TestRunStreamFilters:
             results.append(event)
 
         assert results == ["e1", "e2", "e3"]
+
+    async def test_before_filter_exception_propagates(self, mock_ctx):
+        """An exception raised in _before must be re-raised instead of yielding None."""
+
+        class RaisingBeforeFilter(BaseFilter):
+
+            async def _before(self, ctx, req, rsp):
+                raise ValueError("before_boom")
+
+        async def handle():
+            yield "unreachable"
+
+        with pytest.raises(ValueError, match="before_boom"):
+            async for _ in run_stream_filters(mock_ctx, "req", [RaisingBeforeFilter()], handle):
+                pass
+
+    async def test_handle_exception_propagates(self, mock_ctx):
+        """An exception raised by the stream handle must be re-raised instead of yielding None."""
+        f = RecordingFilter("sf")
+
+        async def handle():
+            yield "first"
+            raise RuntimeError("stream_boom")
+
+        results = []
+        with pytest.raises(RuntimeError, match="stream_boom"):
+            async for event in run_stream_filters(mock_ctx, "req", [f], handle):
+                results.append(event)
+
+        assert results == ["first"]
+
+    async def test_after_filter_exception_propagates(self, mock_ctx):
+        """An exception raised in _after must be re-raised instead of yielding None."""
+
+        class RaisingAfterFilter(BaseFilter):
+
+            async def _after(self, ctx, req, rsp):
+                raise RuntimeError("after_boom")
+
+        async def handle():
+            yield "ok"
+
+        results = []
+        with pytest.raises(RuntimeError, match="after_boom"):
+            async for event in run_stream_filters(mock_ctx, "req", [RaisingAfterFilter()], handle):
+                results.append(event)
+
+        assert results == ["ok"]
+
+    async def test_filter_result_error_raises(self, mock_ctx):
+        """A FilterResult carrying an error must be re-raised."""
+
+        async def handle():
+            yield FilterResult(rsp=None, error=KeyError("missing_key"), is_continue=False)
+
+        with pytest.raises(KeyError, match="missing_key"):
+            async for _ in run_stream_filters(mock_ctx, "req", [], handle):
+                pass
