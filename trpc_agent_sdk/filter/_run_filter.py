@@ -57,8 +57,7 @@ async def run_stream_filters(ctx: AgentContext, req: Any, filters: list[BaseFilt
         if event.error is not None:
             logger.error("run_stream_filters error: %s", event.error)
             raise event.error
-        if event.rsp is not None:
-            yield event.rsp
+        yield event.rsp
 
 
 async def coroutine_handler_adapter(func: AgentFilterHandleType) -> FilterResult:

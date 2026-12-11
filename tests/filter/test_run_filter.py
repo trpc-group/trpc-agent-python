@@ -407,17 +407,3 @@ class TestRunStreamFilters:
         with pytest.raises(KeyError, match="missing_key"):
             async for _ in run_stream_filters(mock_ctx, "req", [], handle):
                 pass
-
-    async def test_skips_none_rsp_without_error(self, mock_ctx):
-        """Control FilterResults with rsp=None and no error must not yield None downstream."""
-
-        async def handle():
-            yield FilterResult(rsp=None, error=None, is_continue=True)
-            yield FilterResult(rsp="real_event", error=None, is_continue=True)
-            yield FilterResult(rsp=None, error=None, is_continue=False)
-
-        results = []
-        async for event in run_stream_filters(mock_ctx, "req", [], handle):
-            results.append(event)
-
-        assert results == ["real_event"]
