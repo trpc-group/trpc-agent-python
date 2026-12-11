@@ -54,7 +54,7 @@ from trpc_agent_sdk.memory import InMemoryMemoryService
 from trpc_agent_sdk.runners import Runner
 from trpc_agent_sdk.sessions import BaseSessionService
 from trpc_agent_sdk.sessions import InMemorySessionService
-from trpc_agent_sdk.dsl.graph import is_graph_internal_state_key
+from trpc_agent_sdk.sessions import is_internal_state_key
 from trpc_agent_sdk.tools import LongRunningFunctionTool
 from trpc_agent_sdk.types import Content
 
@@ -1099,24 +1099,26 @@ class AgUiAgent:
             if http_request:
                 set_agui_http_req(run_config, http_request)
 
+            # Framework-internal keys (``_trpc_*``, e.g. the checkpoint /
+            # interrupt markers, the DSH session JSONL snapshot) are stripped
+            # from the client-supplied state before it reaches the backend:
+            # they are never emitted to the client, so any occurrence here is a
+            # stale echo that must not overwrite the state the next run
+            # resumes from. The same filtered state seeds a new session and
+            # updates an existing one.
+            client_state = {key: value for key, value in (input.state or {}).items() if not is_internal_state_key(key)}
+
             # Ensure session exists
-            await self._ensure_session_exists(app_name, user_id, input.thread_id, input.state)
+            await self._ensure_session_exists(app_name, user_id, input.thread_id, client_state)
 
             # Always synchronise the client-supplied state so UI-driven edits
             # (e.g. the Recipe Demo removing an ingredient from the list) reach
             # the backend for both normal turns and HITL tool-result rounds.
-            # GraphAgent-internal keys (``_trpc_graph_*``, e.g. the checkpoint /
-            # interrupt markers) are stripped first: they are never emitted to
-            # the client, so any occurrence here is a stale echo that must not
-            # overwrite the live checkpoint and restart the graph.
             await self._session_manager.update_session_state(
                 input.thread_id,
                 app_name,
                 user_id,
-                {
-                    key: value
-                    for key, value in (input.state or {}).items() if not is_graph_internal_state_key(key)
-                },
+                client_state,
             )
 
             # Convert messages

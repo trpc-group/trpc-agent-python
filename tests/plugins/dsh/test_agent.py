@@ -1,0 +1,862 @@
+# Tencent is pleased to support the open source community by making tRPC-Agent-Python available.
+#
+# Copyright (C) 2026 Tencent. All rights reserved.
+#
+# tRPC-Agent-Python is licensed under Apache-2.0.
+
+import asyncio
+import base64
+import json
+import uuid
+from pathlib import Path
+
+import pytest
+import trpc_agent_sdk.plugins.dsh._agent as agent_module
+from trpc_agent_sdk.configs import RunConfig
+from trpc_agent_sdk.runners import Runner
+from trpc_agent_sdk.plugins.dsh import DSHAgent
+from trpc_agent_sdk.plugins.dsh import DSHConfig
+from trpc_agent_sdk.plugins.dsh import DSHModel
+from trpc_agent_sdk.plugins.dsh import DSHRunInput
+from trpc_agent_sdk.plugins.dsh._agent import _EventConverter
+from trpc_agent_sdk.plugins.dsh._protocol import DeltaFrame
+from trpc_agent_sdk.plugins.dsh._protocol import EventFrame
+from trpc_agent_sdk.plugins.dsh._protocol import StatusFrame
+from trpc_agent_sdk.plugins.dsh._protocol import TRPC_DSH_SESSION_KEY
+from trpc_agent_sdk.sessions import InMemorySessionService
+from trpc_agent_sdk.types import Blob
+from trpc_agent_sdk.types import Content
+from trpc_agent_sdk.types import FileData
+from trpc_agent_sdk.types import Part
+
+
+class _FakeRuntime:
+
+    def __init__(self):
+        self.initialized = False
+        self.requests = []
+        self.turn = 0
+        self.runtime_cwd = Path.cwd()
+        self.final_jsonl = ""
+
+    async def init(self):
+        self.initialized = True
+
+    async def destroy(self):
+        self.initialized = False
+
+    def _create_jsonl(self, run_input):
+        header = {
+            "type": "session",
+            "version": 4,
+            "id": run_input.session_id,
+            "createdAt": 1,
+            "isSeeded": False,
+            "delegationDepth": 0,
+        }
+        if run_input.cwd:
+            header["cwd"] = run_input.cwd
+        return json.dumps(header) + "\n"
+
+    async def run(self, run_input):
+        self.requests.append(run_input)
+        self.turn += 1
+        text = "first" if self.turn == 1 else "second"
+        base = run_input.jsonl or self._create_jsonl(run_input)
+        next_seq = max(0, len([line for line in base.splitlines() if line.strip()]) - 1)
+        event = {
+            "type": "assistant/message",
+            "seq": next_seq,
+            "data": {
+                "message": {
+                    "content": [{
+                        "type": "text",
+                        "text": text
+                    }]
+                }
+            },
+        }
+        self.final_jsonl = base + json.dumps(event, separators=(",", ":")) + "\n"
+
+        yield DeltaFrame(kind="text", text=text)
+        yield EventFrame(
+            event_type=event["type"],
+            data=event["data"],
+        )
+        yield StatusFrame(status="idle")
+
+    async def get_jsonl(self, session_id):
+        return self.final_jsonl
+
+
+class _FailingRuntime(_FakeRuntime):
+
+    async def run(self, run_input):
+        self.requests.append(run_input)
+        yield DeltaFrame(kind="text", text="partial")
+        raise RuntimeError("turn failed")
+
+
+def _text(text: str) -> Content:
+    return Content(parts=[Part(text=text)])
+
+
+def _dsh_conf(tmp_path, **model_fields):
+    """Build a test DSHConfig with an OpenAI model by default."""
+
+    provider = model_fields.pop("provider", "openai")
+    model_name = model_fields.pop("model", "test-model")
+    if provider in ("openai", "openai-responses", "anthropic"):
+        model_fields.setdefault("base_url", "http://gateway")
+    return DSHConfig(
+        profile="test",
+        dsh_home=str(tmp_path),
+        model=DSHModel(provider=provider, model=model_name, **model_fields),
+    )
+
+
+def _agent() -> DSHAgent:
+    return DSHAgent(
+        name="dsh_agent",
+        dsh_conf=DSHConfig(profile="test", dsh_home="/tmp"),
+    )
+
+
+def _partial_text(events):
+    chunks = []
+    for event in events:
+        if not event.partial or not event.content or not event.content.parts:
+            continue
+        for part in event.content.parts:
+            if part.text and not part.thought:
+                chunks.append(part.text)
+    return "".join(chunks)
+
+
+async def _run_turn(agent, new_message, session_service, session_id, run_config=None):
+    runner = Runner(app_name="demo", agent=agent, session_service=session_service)
+    kwargs = {}
+    if run_config is not None:
+        kwargs["run_config"] = run_config
+    events = [
+        event async for event in runner.run_async(
+            user_id="u1",
+            session_id=session_id,
+            new_message=new_message,
+            **kwargs,
+        )
+    ]
+    session = await session_service.get_session(app_name="demo", user_id="u1", session_id=session_id)
+    return events, session
+
+
+async def _run_single_turn(agent, new_message, run_config=None):
+    session_service = InMemorySessionService()
+    session_id = str(uuid.uuid4())
+    await session_service.create_session(
+        app_name="demo",
+        user_id="u1",
+        session_id=session_id,
+    )
+    return await _run_turn(agent, new_message, session_service, session_id, run_config)
+
+
+def test_default_content_blocks_convert_text_image_and_file():
+    image = b"\x89PNG\r\n\x1a\n"
+    file = b"%PDF-1.4\n"
+    message = Content(parts=[
+        Part(text="describe"),
+        Part(inline_data=Blob(data=image, mime_type="image/png")),
+        Part(inline_data=Blob(data=file, mime_type="application/pdf")),
+    ])
+
+    blocks = _agent()._default_content_blocks(message)
+
+    assert blocks[0] == {"type": "text", "text": "describe"}
+    assert blocks[1]["type"] == "image"
+    assert blocks[1]["mimeType"] == "image/png"
+    assert base64.b64decode(blocks[1]["data"]) == image
+    assert blocks[2]["type"] == "file"
+    assert base64.b64decode(blocks[2]["data"]) == file
+
+
+def test_default_content_blocks_use_part_name():
+    message = Content(parts=[
+        Part(
+            inline_data=Blob(data=b"%PDF-1.4\n", mime_type="application/pdf"),
+            part_metadata={"name": "report.pdf"},
+        ),
+    ])
+
+    blocks = _agent()._default_content_blocks(message)
+    assert blocks[0]["name"] == "report.pdf"
+
+
+def _warning_messages(monkeypatch):
+    messages = []
+
+    def warning(format_str, *args, **kwargs):
+        messages.append(format_str % args if args else format_str)
+
+    monkeypatch.setattr(agent_module.logger, "warning", warning)
+    return messages
+
+
+def test_file_data_data_uri_is_converted():
+    message = Content(parts=[
+        Part(file_data=FileData(
+            file_uri="data:application/pdf;base64,JVBERi0=",
+            mime_type="application/pdf",
+            display_name="report.pdf",
+        )),
+    ])
+
+    blocks = _agent()._default_content_blocks(message)
+
+    assert blocks == [{
+        "type": "file",
+        "data": "JVBERi0=",
+        "name": "report.pdf",
+    }]
+
+
+def test_file_data_image_uri_is_converted():
+    message = Content(parts=[
+        Part(file_data=FileData(
+            file_uri="data:image/png;base64,iVBORw0KGgo=",
+            mime_type="image/png",
+            display_name="cat.png",
+        )),
+    ])
+
+    blocks = _agent()._default_content_blocks(message)
+
+    assert blocks == [{
+        "type": "image",
+        "data": "iVBORw0KGgo=",
+        "mimeType": "image/png",
+        "name": "cat.png",
+    }]
+
+
+def test_file_data_unsupported_uri_is_dropped_with_warning(monkeypatch):
+    warnings = _warning_messages(monkeypatch)
+    message = Content(parts=[
+        Part(text="summarize"),
+        Part(file_data=FileData(
+            file_uri="file:///tmp/report.pdf",
+            mime_type="application/pdf",
+        )),
+    ])
+
+    blocks = _agent()._default_content_blocks(message)
+
+    assert blocks == [{"type": "text", "text": "summarize"}]
+    assert any("unsupported URI scheme" in message for message in warnings)
+    assert any("'file'" in message for message in warnings)
+
+
+def test_file_data_malformed_data_uri_is_dropped_with_warning(monkeypatch):
+    warnings = _warning_messages(monkeypatch)
+    message = Content(parts=[
+        Part(file_data=FileData(file_uri="data:application/pdf,JVBERi0=")),
+    ])
+
+    assert _agent()._default_content_blocks(message) == []
+    assert any("expected data:<mime>;base64,<payload>" in message for message in warnings)
+
+
+def test_file_data_invalid_base64_is_dropped_with_warning(monkeypatch):
+    warnings = _warning_messages(monkeypatch)
+    message = Content(parts=[
+        Part(file_data=FileData(file_uri="data:application/pdf;base64,%%%")),
+    ])
+
+    assert _agent()._default_content_blocks(message) == []
+    assert any("not valid base64" in message for message in warnings)
+
+
+def test_file_data_wrapped_base64_is_converted():
+    payload = base64.encodebytes(b"%PDF-1.4\n" * 20).decode("ascii")
+    message = Content(parts=[
+        Part(file_data=FileData(
+            file_uri=f"data:application/pdf;base64,{payload}",
+            mime_type="application/pdf",
+            display_name="report.pdf",
+        )),
+    ])
+
+    blocks = _agent()._default_content_blocks(message)
+
+    assert blocks[0]["type"] == "file"
+    assert base64.b64decode(blocks[0]["data"]) == b"%PDF-1.4\n" * 20
+
+
+def test_file_data_percent_encoded_base64_is_converted():
+    message = Content(parts=[
+        Part(file_data=FileData(file_uri="data:image/png;base64,iVBORw0KGgo%3D%0A")),
+    ])
+
+    blocks = _agent()._default_content_blocks(message)
+
+    assert blocks == [{
+        "type": "image",
+        "data": "iVBORw0KGgo=",
+        "mimeType": "image/png",
+    }]
+
+
+def test_file_data_mime_conflict_is_dropped_with_warning(monkeypatch):
+    warnings = _warning_messages(monkeypatch)
+    message = Content(parts=[
+        Part(file_data=FileData(
+            file_uri="data:image/png;base64,iVBORw0KGgo=",
+            mime_type="application/pdf",
+        )),
+    ])
+
+    assert _agent()._default_content_blocks(message) == []
+    assert any("conflicts" in message for message in warnings)
+
+
+def _valid_run_input(**overrides):
+    values = {
+        "session_id": "s1",
+        "content_blocks": [{
+            "type": "text",
+            "text": "hi"
+        }],
+    }
+    values.update(overrides)
+    return DSHRunInput(**values)
+
+
+@pytest.mark.parametrize("overrides, match", [
+    ({
+        "session_id": ""
+    }, "session_id"),
+    ({
+        "session_id": 123
+    }, "session_id"),
+    ({
+        "content_blocks": []
+    }, "content_blocks"),
+    ({
+        "content_blocks": "not-a-list"
+    }, "content_blocks"),
+    ({
+        "jsonl": 123
+    }, "jsonl"),
+    ({
+        "cwd": ""
+    }, "cwd"),
+    ({
+        "cwd": 123
+    }, "cwd"),
+    ({
+        "meta": "not-a-dict"
+    }, "meta"),
+])
+def test_validate_run_input_rejects_invalid_fields(overrides, match):
+    with pytest.raises((TypeError, ValueError), match=match):
+        _agent()._validate_run_input(_valid_run_input(**overrides))
+
+
+def test_two_turns_persist_jsonl_and_meta(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path, base_url="http://localhost", api_key="key"),
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        session_service = InMemorySessionService()
+        session_id = "s1"
+        await session_service.create_session(
+            app_name="demo",
+            user_id="u1",
+            session_id=session_id,
+        )
+
+        first_events, session = await _run_turn(agent, _text("first question"), session_service, session_id)
+        assert _partial_text(first_events) == "first"
+        assert TRPC_DSH_SESSION_KEY in session.state
+        assert '"text":"first"' in session.state[TRPC_DSH_SESSION_KEY]
+        assert runtime.requests[0].jsonl == ""
+        assert runtime.requests[0].cwd == str(runtime.runtime_cwd)
+
+        second_events, session = await _run_turn(
+            agent,
+            _text("second question"),
+            session_service,
+            session_id,
+            run_config=RunConfig(custom_data={"tenant_id": "tenant-a"}),
+        )
+        assert _partial_text(second_events) == "second"
+        assert len(runtime.requests) == 2
+        assert runtime.requests[1].jsonl is not None
+        assert runtime.requests[1].jsonl != ""
+        assert '"text":"first"' in runtime.requests[1].jsonl
+        assert runtime.requests[1].meta == {"tenant_id": "tenant-a"}
+
+        assert '"text":"first"' in session.state[TRPC_DSH_SESSION_KEY]
+        assert '"text":"second"' in session.state[TRPC_DSH_SESSION_KEY]
+
+    asyncio.run(scenario())
+
+
+def test_runtime_error_persists_jsonl(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path, base_url="http://localhost", api_key="key"),
+        )
+        runtime = _FailingRuntime()
+        runtime.final_jsonl = '{"type":"session","version":4,"id":"s1"}\n'
+        agent._runtime = runtime
+        await agent.init()
+
+        events = []
+        with pytest.raises(RuntimeError, match="turn failed"):
+            async for event in agent._run_async_impl(_PrepareContext()):
+                events.append(event)
+
+        assert events[-1].actions.state_delta[TRPC_DSH_SESSION_KEY] == runtime.final_jsonl
+
+    asyncio.run(scenario())
+
+
+def test_inline_image_is_sent_to_runtime(tmp_path):
+
+    async def scenario():
+        image = b"\x89PNG\r\n\x1a\n"
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        message = Content(parts=[
+            Part(text="describe"),
+            Part(inline_data=Blob(data=image, mime_type="image/png")),
+        ])
+        await _run_single_turn(agent, message)
+
+        blocks = runtime.requests[0].content_blocks
+        assert blocks[0] == {"type": "text", "text": "describe"}
+        assert blocks[1]["type"] == "image"
+        assert base64.b64decode(blocks[1]["data"]) == image
+
+    asyncio.run(scenario())
+
+
+def test_model_none_lets_profile_choose(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=DSHConfig(profile="test", dsh_home=str(tmp_path)),
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+        assert agent.dsh_conf.model is None
+
+        await _run_single_turn(agent, _text("question"))
+        assert runtime.requests[0].content_blocks
+
+    asyncio.run(scenario())
+
+
+def test_custom_dsh_input_can_handle_file_data(tmp_path):
+
+    async def scenario():
+
+        async def custom_dsh_input(ctx, run_input):
+            run_input.content_blocks.append({
+                "type": "file",
+                "attachment": {
+                    "attachmentId": "file-1",
+                    "name": "report.pdf",
+                    "bytes": 3,
+                },
+            })
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            custom_dsh_input=custom_dsh_input,
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        message = Content(parts=[
+            Part(file_data=FileData(file_uri="file:///tmp/report.pdf", mime_type="application/pdf")),
+        ])
+        await _run_single_turn(agent, message)
+
+        block = runtime.requests[0].content_blocks[0]
+        assert block["type"] == "file"
+        assert block["attachment"]["name"] == "report.pdf"
+
+    asyncio.run(scenario())
+
+
+def test_custom_dsh_input_changes_cwd(tmp_path):
+
+    async def scenario():
+        session_cwd = tmp_path / "workspace"
+        session_cwd.mkdir()
+
+        async def custom_dsh_input(ctx, run_input):
+            run_input.cwd = str(session_cwd)
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            custom_dsh_input=custom_dsh_input,
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        _, session = await _run_single_turn(agent, _text("question"))
+        assert runtime.requests[0].jsonl == ""
+        assert runtime.requests[0].cwd == str(session_cwd)
+        header = json.loads(session.state[TRPC_DSH_SESSION_KEY].splitlines()[0])
+        assert header["cwd"] == str(session_cwd)
+
+    asyncio.run(scenario())
+
+
+def test_custom_dsh_input_can_replace_jsonl(tmp_path):
+
+    async def scenario():
+
+        async def custom_dsh_input(ctx, run_input):
+            header = {
+                "type": "session",
+                "version": 4,
+                "id": run_input.session_id,
+                "createdAt": 1,
+                "isSeeded": False,
+                "delegationDepth": 0,
+            }
+            seed = {"type": "session/end-seed", "seq": 0, "time": 1, "data": {}}
+            run_input.jsonl = json.dumps(header) + "\n" + json.dumps(seed) + "\n"
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            custom_dsh_input=custom_dsh_input,
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        _, session = await _run_single_turn(agent, _text("question"))
+        request = runtime.requests[0]
+        assert json.loads(request.jsonl.splitlines()[0])["version"] == 4
+        assert json.loads(request.jsonl.splitlines()[0])["createdAt"] == 1
+        assert TRPC_DSH_SESSION_KEY in session.state
+        assert '"text":"first"' in session.state[TRPC_DSH_SESSION_KEY]
+
+    asyncio.run(scenario())
+
+
+def test_custom_dsh_input_modifies_run_input_in_place(tmp_path):
+
+    async def scenario():
+
+        async def custom_dsh_input(ctx, run_input):
+            run_input.meta["from_callback"] = True
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            custom_dsh_input=custom_dsh_input,
+        )
+        agent._runtime = _FakeRuntime()
+
+        run_input = await agent._prepare_run(_PrepareContext())
+        assert run_input.meta["from_callback"] is True
+
+    asyncio.run(scenario())
+
+
+def test_custom_dsh_input_rejects_new_run_input(tmp_path):
+
+    async def scenario():
+
+        async def custom_dsh_input(ctx, run_input):
+            return DSHRunInput(
+                session_id=run_input.session_id,
+                content_blocks=run_input.content_blocks,
+            )
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            custom_dsh_input=custom_dsh_input,
+        )
+        agent._runtime = _FakeRuntime()
+
+        with pytest.raises(TypeError, match="must modify run_input in place"):
+            await agent._prepare_run(_PrepareContext())
+
+    asyncio.run(scenario())
+
+
+def test_custom_dsh_input_can_append_durable_block(tmp_path):
+
+    async def scenario():
+
+        async def custom_dsh_input(ctx, run_input):
+            run_input.content_blocks.append({
+                "type": "image",
+                "attachment": {
+                    "attachmentId": "att-1",
+                    "mediaType": "image/png",
+                    "bytes": 3,
+                    "width": 1,
+                    "height": 1,
+                },
+            })
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            custom_dsh_input=custom_dsh_input,
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        await _run_single_turn(agent, _text("question"))
+        assert runtime.requests[0].content_blocks[1]["type"] == "image"
+        assert runtime.requests[0].content_blocks[1]["attachment"]["attachmentId"] == "att-1"
+
+    asyncio.run(scenario())
+
+
+def _converter():
+    return _EventConverter(
+        invocation_id="inv-1",
+        author="dsh_agent",
+        branch=None,
+    )
+
+
+def _convert(frame):
+    return _converter().convert(frame)
+
+
+def _event_frame(event):
+    return EventFrame(
+        event_type=event["type"],
+        data=event["data"],
+    )
+
+
+def test_text_delta_is_partial():
+    event = _convert(DeltaFrame(kind="text", text="hello"))
+    assert event is not None
+    assert event.partial is True
+    assert event.content.parts[0].text == "hello"
+    assert not event.content.parts[0].thought
+
+
+def test_reasoning_delta_is_thought():
+    event = _convert(DeltaFrame(kind="reasoning", text="thinking"))
+    assert event is not None
+    assert event.partial is True
+    assert event.content.parts[0].text == "thinking"
+    assert event.content.parts[0].thought is True
+
+
+def test_assistant_message_keeps_text_and_reasoning():
+    event = _convert(
+        _event_frame({
+            "type": "assistant/message",
+            "seq": 5,
+            "data": {
+                "message": {
+                    "content": [
+                        {
+                            "type": "reasoning",
+                            "text": "plan"
+                        },
+                        {
+                            "type": "text",
+                            "text": "answer"
+                        },
+                        {
+                            "type": "tool-call",
+                            "id": "c1",
+                            "name": "lookup",
+                            "arguments": "{}"
+                        },
+                    ],
+                },
+            },
+        }))
+    assert event is not None
+    assert event.partial is False
+    assert [part.text for part in event.content.parts] == ["plan", "answer"]
+    assert event.content.parts[0].thought is True
+
+
+def test_tool_call_and_result_are_paired():
+    converter = _converter()
+    call = converter.convert(
+        _event_frame({
+            "type": "tool/call",
+            "seq": 1,
+            "data": {
+                "callId": "c1",
+                "name": "lookup",
+                "arguments": '{"key":"v"}'
+            },
+        }))
+    assert call is not None
+    function_call = call.content.parts[0].function_call
+    assert function_call.id == "c1"
+    assert function_call.name == "lookup"
+    assert function_call.args == {"key": "v"}
+    assert converter._call_names == {"c1": "lookup"}
+
+    result = converter.convert(
+        _event_frame({
+            "type": "tool/result",
+            "seq": 2,
+            "data": {
+                "message": {
+                    "toolCallId": "c1",
+                    "content": [{
+                        "type": "text",
+                        "text": "result text"
+                    }],
+                },
+            },
+        }))
+    assert result is not None
+    function_response = result.content.parts[0].function_response
+    assert function_response.id == "c1"
+    assert function_response.name == "lookup"
+    assert function_response.response == {"result": "result text"}
+
+
+def test_non_surface_events_are_ignored():
+    assert _convert(_event_frame({"type": "turn/end", "seq": 9, "data": {}})) is None
+    assert _convert(StatusFrame(status="idle")) is None
+
+
+def test_custom_persistent_skips_session_state(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            custom_persistent=True,
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        events, session = await _run_single_turn(agent, _text("first question"))
+        assert _partial_text(events) == "first"
+        assert TRPC_DSH_SESSION_KEY not in session.state
+        assert runtime.requests[0].jsonl is None
+
+    asyncio.run(scenario())
+
+
+class _PrepareContext:
+
+    def __init__(self):
+        self.app_name = "demo"
+        self.user_id = "u1"
+        self.user_content = _text("question")
+        self.run_config = None
+        self.session = type("_Session", (), {"id": "s1", "state": {}})()
+        self.invocation_id = "inv-1"
+        self.branch = None
+
+
+def test_custom_persistent_rejects_callback_jsonl(tmp_path):
+
+    async def scenario():
+
+        async def custom_dsh_input(ctx, run_input):
+            run_input.jsonl = ""
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            custom_persistent=True,
+            custom_dsh_input=custom_dsh_input,
+        )
+        agent._runtime = _FakeRuntime()
+
+        with pytest.raises(ValueError, match="must not set jsonl"):
+            await agent._prepare_run(_PrepareContext())
+
+    asyncio.run(scenario())
+
+
+def test_runtime_is_created_in_init_and_cleared_on_destroy(monkeypatch, tmp_path):
+
+    class _Runtime:
+
+        def __init__(self, dsh_conf, *, custom_persistent=False):
+            self.dsh_conf = dsh_conf
+            self.custom_persistent = custom_persistent
+            self.initialized = False
+            self.destroyed = False
+
+        async def init(self):
+            self.initialized = True
+
+        async def destroy(self):
+            self.destroyed = True
+
+    monkeypatch.setattr(agent_module, "DSHRuntime", _Runtime)
+    agent = DSHAgent(name="dsh_agent", dsh_conf=_dsh_conf(tmp_path))
+    assert agent._runtime is None
+
+    asyncio.run(agent.init())
+    runtime = agent._runtime
+    assert isinstance(runtime, _Runtime)
+    assert runtime.initialized is True
+
+    asyncio.run(agent.destroy())
+    assert runtime.destroyed is True
+    assert agent._runtime is None
+
+
+def test_init_failure_clears_runtime(monkeypatch, tmp_path):
+
+    class _Runtime:
+
+        def __init__(self, dsh_conf, *, custom_persistent=False):
+            pass
+
+        async def init(self):
+            raise RuntimeError("boom")
+
+        async def destroy(self):
+            pass
+
+    monkeypatch.setattr(agent_module, "DSHRuntime", _Runtime)
+    agent = DSHAgent(name="dsh_agent", dsh_conf=_dsh_conf(tmp_path))
+
+    with pytest.raises(RuntimeError, match="boom"):
+        asyncio.run(agent.init())
+    assert agent._runtime is None
