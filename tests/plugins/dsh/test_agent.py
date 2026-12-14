@@ -12,7 +12,11 @@ from pathlib import Path
 
 import pytest
 import trpc_agent_sdk.plugins.dsh._agent as agent_module
+from trpc_agent_sdk.cancel import SessionKey
+from trpc_agent_sdk.cancel import get_cancel_event
 from trpc_agent_sdk.configs import RunConfig
+from trpc_agent_sdk.events import AgentCancelledEvent
+from trpc_agent_sdk.exceptions import RunCancelledException
 from trpc_agent_sdk.runners import Runner
 from trpc_agent_sdk.plugins.dsh import DSHAgent
 from trpc_agent_sdk.plugins.dsh import DSHConfig
@@ -38,6 +42,8 @@ class _FakeRuntime:
         self.turn = 0
         self.runtime_cwd = Path.cwd()
         self.final_jsonl = ""
+        self.cancels = []
+        self.cancel_result = True
 
     async def init(self):
         self.initialized = True
@@ -88,6 +94,10 @@ class _FakeRuntime:
     async def get_jsonl(self, session_id):
         return self.final_jsonl
 
+    async def cancel(self, session_id):
+        self.cancels.append(session_id)
+        return self.cancel_result
+
 
 class _FailingRuntime(_FakeRuntime):
 
@@ -95,6 +105,36 @@ class _FailingRuntime(_FakeRuntime):
         self.requests.append(run_input)
         yield DeltaFrame(kind="text", text="partial")
         raise RuntimeError("turn failed")
+
+
+class _CancellableRuntime(_FakeRuntime):
+    """Holds the turn open until the test releases the next frame."""
+
+    def __init__(self):
+        super().__init__()
+        self.release = asyncio.Event()
+
+    async def run(self, run_input):
+        self.requests.append(run_input)
+        base = run_input.jsonl or self._create_jsonl(run_input)
+        self.final_jsonl = base + json.dumps(
+            {
+                "type": "turn/end",
+                "seq": 0,
+                "data": {
+                    "reason": {
+                        "kind": "aborted",
+                        "reason": {
+                            "kind": "user"
+                        }
+                    }
+                },
+            },
+            separators=(",", ":")) + "\n"
+
+        yield DeltaFrame(kind="text", text="partial")
+        await self.release.wait()
+        yield StatusFrame(status="idle")
 
 
 def _text(text: str) -> Content:
@@ -426,6 +466,154 @@ def test_runtime_error_persists_jsonl(tmp_path):
                 events.append(event)
 
         assert events[-1].actions.state_delta[TRPC_DSH_SESSION_KEY] == runtime.final_jsonl
+
+    asyncio.run(scenario())
+
+
+def test_cancel_signal_requests_cancel_and_persists_jsonl(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path, base_url="http://localhost", api_key="key"),
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        cancel_event = asyncio.Event()
+        cancel_event.set()
+        events = []
+        with pytest.raises(RunCancelledException, match="was cancelled"):
+            async for event in agent._run_async_impl(_PrepareContext(cancel_event=cancel_event)):
+                events.append(event)
+
+        # The first frame after the signal carries the request to DSH; the
+        # turn then runs to idle and the snapshot is persisted before the
+        # exception escapes.
+        assert runtime.cancels == ["session:demo:u1:s1"]
+        assert _partial_text(events) == "first"
+        assert events[-1].actions.state_delta[TRPC_DSH_SESSION_KEY] == runtime.final_jsonl
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cancel_result", [False, None], ids=["accepted-false", "request-failed"])
+def test_cancel_not_accepted_completes_normally(tmp_path, cancel_result):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+        )
+        runtime = _FakeRuntime()
+        runtime.cancel_result = cancel_result
+        agent._runtime = runtime
+
+        cancel_event = asyncio.Event()
+        cancel_event.set()
+        events = [event async for event in agent._run_async_impl(_PrepareContext(cancel_event=cancel_event))]
+
+        # The request is still sent once, but a settled or failed cancel does
+        # not mark the completed turn as cancelled.
+        assert runtime.cancels == ["session:demo:u1:s1"]
+        assert _partial_text(events) == "first"
+        assert events[-1].actions.state_delta[TRPC_DSH_SESSION_KEY] == runtime.final_jsonl
+
+    asyncio.run(scenario())
+
+
+def test_turn_without_cancel_signal_completes_normally(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+
+        events = [event async for event in agent._run_async_impl(_PrepareContext(cancel_event=asyncio.Event()))]
+
+        assert runtime.cancels == []
+        assert _partial_text(events) == "first"
+        assert events[-1].actions.state_delta[TRPC_DSH_SESSION_KEY] == runtime.final_jsonl
+
+    asyncio.run(scenario())
+
+
+def test_entry_checkpoint_raises_before_prompt(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+
+        with pytest.raises(RunCancelledException, match="was cancelled"):
+            async for _ in agent._run_async_impl(_PrepareContext(cancelled=True)):
+                pass
+
+        assert runtime.requests == []
+        assert runtime.cancels == []
+
+    asyncio.run(scenario())
+
+
+def test_runner_cancel_run_persists_jsonl_and_yields_cancelled_event(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path, base_url="http://localhost", api_key="key"),
+        )
+        runtime = _CancellableRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        session_service = InMemorySessionService()
+        session_id = "s1"
+        await session_service.create_session(
+            app_name="demo",
+            user_id="u1",
+            session_id=session_id,
+        )
+        runner = Runner(app_name="demo", agent=agent, session_service=session_service)
+
+        first_event = asyncio.Event()
+        events = []
+
+        async def consume():
+            async for event in runner.run_async(
+                    user_id="u1",
+                    session_id=session_id,
+                    new_message=_text("long question"),
+            ):
+                events.append(event)
+                first_event.set()
+
+        task = asyncio.create_task(consume())
+        await first_event.wait()
+        cancel_event = await get_cancel_event(SessionKey(app_name="demo", user_id="u1", session_id=session_id))
+        assert cancel_event is not None
+        cancel_task = asyncio.create_task(runner.cancel_run_async(user_id="u1", session_id=session_id, timeout=5.0))
+        # Wait until cancel_run_async has set the cancel event, then let the
+        # next frame arrive so the agent reaches its cancellation checkpoint.
+        await asyncio.wait_for(cancel_event.wait(), timeout=1.0)
+        runtime.release.set()
+
+        confirmed = await cancel_task
+        await task
+
+        assert confirmed is True
+        assert runtime.cancels == ["session:demo:u1:s1"]
+        assert isinstance(events[-1], AgentCancelledEvent)
+        assert _partial_text(events) == "partial"
+
+        session = await session_service.get_session(app_name="demo", user_id="u1", session_id=session_id)
+        assert '"kind":"aborted"' in session.state[TRPC_DSH_SESSION_KEY]
 
     asyncio.run(scenario())
 
@@ -780,7 +968,7 @@ def test_custom_persistent_skips_session_state(tmp_path):
 
 class _PrepareContext:
 
-    def __init__(self):
+    def __init__(self, cancel_event=None, cancelled=False):
         self.app_name = "demo"
         self.user_id = "u1"
         self.user_content = _text("question")
@@ -788,6 +976,15 @@ class _PrepareContext:
         self.session = type("_Session", (), {"id": "s1", "state": {}})()
         self.invocation_id = "inv-1"
         self.branch = None
+        self.cancel_event = cancel_event
+        self.cancelled = cancelled
+
+    async def raise_if_cancelled(self):
+        if self.cancelled:
+            raise RunCancelledException("Run for session s1 was cancelled")
+
+    async def get_cancel_event(self):
+        return self.cancel_event
 
 
 def test_custom_persistent_rejects_callback_jsonl(tmp_path):

@@ -11,6 +11,7 @@ trpc-agent 为此提供了 Cancel 机制。Agent 在几个检查点检查有没�
 | Single Agent | `LlmAgent` | ✅ | ✅ | 在 LLM 流式输出、工具执行等位置设置检查点 |
 | Single Agent | `LangGraphAgent` | ✅ | ✅ | Steering 由业务自定义节点消费 |
 | Single Agent | `ClaudeAgent` | ✅ | ✅ | 在 Claude SDK 流式输出中设置检查点 |
+| Single Agent | `DSHAgent` | ✅ | — | 取消信号转成 `session/trpc-cancel`，由 DSH 中断当前 turn |
 | Single Agent | `TrpcRemoteA2aAgent` | ✅ | — | Steering 由远端 A2A 服务决定 |
 | Multi Agent | `ChainAgent` | ✅ | ❌ | 多 Agent 顺序执行，插话目标不唯一 |
 | Multi Agent | `ParallelAgent` | ✅ | ❌ | 多个 Agent 并发执行，插话目标不确定 |
@@ -630,6 +631,28 @@ async def run_with_steering():
 **完整示例：**
 - Cancel：[examples/claude_agent_with_cancel](../../../examples/claude_agent_with_cancel/README.md)
 - Steering：[examples/claude_agent_with_steering](../../../examples/claude_agent_with_steering/README.md)
+
+### DSHAgent
+
+DSHAgent 把 tRPC 的取消信号转成 DSH 的 turn 中断：每收到一个 frame 检查一次取消信号，置位就发 `session/trpc-cancel`，DSH 中断当前 turn（LLM 流式输出和工具执行拿到同一个 abort signal），追加 `turn/end`（`reason.kind=aborted`）后回到 idle。DSHAgent 等到 idle 再取回会话 JSONL 落库，最后抛 `RunCancelledException`，由 Runner 补 cancel marker 并返回 `AgentCancelledEvent`。被取消的这一轮保留在 DSH 历史里，下一轮 resume 时模型能看到自己做到一半被打断。
+
+取消要等下一个 frame 才送达：工具执行期间没有 frame，工具跑完后本轮才被中断。`task.cancel()`、客户端断连（`CancelledError` / `GeneratorExit`）不在支持范围。
+
+**使用示例：**
+
+```python
+import asyncio
+
+# 运行并支持 Cancel
+async def run_with_cancel():
+    task = asyncio.create_task(run_agent())
+    await asyncio.sleep(1)
+    await runner.cancel_run_async(user_id, session_id, timeout=30)
+    await task
+```
+
+**完整示例：**
+- Cancel：[examples/dsh_agent_with_cancel](../../../examples/dsh_agent_with_cancel/README.md)
 
 ### TeamAgent
 
