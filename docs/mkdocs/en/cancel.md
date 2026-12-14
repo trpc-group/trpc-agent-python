@@ -11,6 +11,7 @@ This capability has been integrated into all Agents provided by the framework. C
 | Single Agent | `LlmAgent` | ✅ | ✅ | Checkpoints set at LLM streaming output, tool execution, and other locations |
 | Single Agent | `LangGraphAgent` | ✅ | ✅ | Steering is consumed by a user-defined graph node |
 | Single Agent | `ClaudeAgent` | ✅ | ✅ | Checkpoints set during claude-sdk streaming output |
+| Single Agent | `DSHAgent` | ✅ | — | The cancel signal becomes `session/trpc-cancel`, and DSH aborts the running turn |
 | Single Agent | `TrpcRemoteA2aAgent` | ✅ | — | Steering is decided by the remote A2A service |
 | Multi Agent | `ChainAgent` | ✅ | ❌ | Sequential execution leaves no unique target for the correction |
 | Multi Agent | `ParallelAgent` | ✅ | ❌ | Several Agents run concurrently, so the target is ambiguous |
@@ -634,6 +635,28 @@ async def run_with_steering():
 **Full examples:**
 - Cancel: [examples/claude_agent_with_cancel](../../../examples/claude_agent_with_cancel/README.md)
 - Steering: [examples/claude_agent_with_steering](../../../examples/claude_agent_with_steering/README.md)
+
+### DSHAgent
+
+DSHAgent turns the tRPC cancel signal into a DSH turn abort: it checks the cancel signal once per frame, and once set it sends `session/trpc-cancel`. DSH aborts the running turn (the LLM stream and tool execution share the same abort signal), appends `turn/end` (`reason.kind=aborted`) and returns to idle. DSHAgent waits for idle, fetches the session JSONL and persists it, then raises `RunCancelledException` so Runner appends the cancel marker and returns `AgentCancelledEvent`. The cancelled turn stays in the DSH history, so the model sees it was interrupted mid-way when the next turn resumes.
+
+Cancellation is delivered on the next frame: no frames arrive while a tool runs, so the turn is aborted after the tool returns. `task.cancel()` and client disconnects (`CancelledError` / `GeneratorExit`) are out of scope.
+
+**Usage example:**
+
+```python
+import asyncio
+
+# Run with cancel support
+async def run_with_cancel():
+    task = asyncio.create_task(run_agent())
+    await asyncio.sleep(1)
+    await runner.cancel_run_async(user_id, session_id, timeout=30)
+    await task
+```
+
+**Full examples:**
+- Cancel: [examples/dsh_agent_with_cancel](../../../examples/dsh_agent_with_cancel/README.md)
 
 ### TeamAgent
 
