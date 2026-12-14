@@ -1,0 +1,282 @@
+# Tencent is pleased to support the open source community by making tRPC-Agent-Python available.
+#
+# Copyright (C) 2026 Tencent. All rights reserved.
+#
+# tRPC-Agent-Python is licensed under Apache-2.0.
+"""DSH runtime lifecycle and per-turn orchestration."""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from deepseek_harness import HarnessConfig
+
+from ._client import DshClient
+from ._config import DSHConfig
+from ._config import _MANAGED_PROVIDERS
+from ._protocol import ASSISTANT_DELTA_METHOD
+from ._protocol import DSHRunInput
+from ._protocol import DeltaFrame
+from ._protocol import EventFrame
+from ._protocol import Frame
+from ._protocol import SESSION_EVENT_METHOD
+from ._protocol import SESSION_STATUS_METHOD
+from ._protocol import TRANSPORT_CLOSED_METHOD
+from ._protocol import TRPC_JSONL_HANDLER
+from ._protocol import TRPC_PROMPT_HANDLER
+from ._protocol import StatusFrame
+
+_COMMON_PLUGIN_NAMES = (
+    "trpc-request-context.mjs",
+    "trpc-jsonrpc-server.mjs",
+)
+_SESSION_BACKEND_PLUGIN = "trpc-session-backend.mjs"
+
+
+class DSHRuntime:
+    """Own one DSH subprocess and translate prompts into tRPC frames."""
+
+    def __init__(self, dsh_conf: DSHConfig, *, custom_persistent: bool = False) -> None:
+        self.dsh_conf = dsh_conf
+        self.custom_persistent = custom_persistent
+        dsh_home = dsh_conf.dsh_home
+        if dsh_home is None or not dsh_home.strip():
+            raise ValueError("DSHConfig.dsh_home must not be empty")
+        profile = dsh_conf.profile
+        if profile is None or not profile.strip():
+            raise ValueError("DSHConfig.profile must not be empty")
+
+        self.dsh_home = Path(dsh_home).expanduser().resolve()
+        self.profile = profile
+        self.profile_dir = self.dsh_home / "profiles" / profile
+        self.runtime_cwd = Path(dsh_conf.runtime_cwd or Path.cwd()).expanduser().resolve()
+
+        env = dict(dsh_conf.env)
+        model = dsh_conf.model
+        if model is not None:
+            if model.provider in _MANAGED_PROVIDERS:
+                if model.api_key is not None:
+                    env["TRPC_DSH_API_KEY"] = model.api_key
+            elif model.provider == "deepseek-official":
+                if model.base_url is not None:
+                    env["DEEPSEEK_BASE_URL"] = model.base_url
+                if model.api_key is not None:
+                    env["DEEPSEEK_API_KEY"] = model.api_key
+        self.env = env
+
+        self._client: DshClient | None = None
+        self._framework_dir: Path | None = None
+
+    async def init(self) -> None:
+        if self._client is not None:
+            return
+        if not self.profile_dir.is_dir():
+            raise FileNotFoundError(f"DSH profile directory does not exist: {self.profile_dir}")
+        if not self.runtime_cwd.is_dir():
+            raise FileNotFoundError(f"DSH runtime_cwd does not exist: {self.runtime_cwd}")
+
+        framework_dir = Path(tempfile.mkdtemp(prefix=".trpc-agent-", dir=str(self.profile_dir)))
+        try:
+            plugin_dir = framework_dir / "plugins"
+            plugin_dir.mkdir()
+            source_dir = Path(__file__).resolve().parent / "dsh_plugins"
+            plugin_names = _COMMON_PLUGIN_NAMES
+            if not self.custom_persistent:
+                plugin_names = (*plugin_names, _SESSION_BACKEND_PLUGIN)
+            for name in plugin_names:
+                shutil.copy2(source_dir / name, plugin_dir / name)
+
+            framework_patch = framework_dir / "framework.patch.yml"
+            framework_patch.write_text(
+                self._framework_patch(
+                    plugin_dir,
+                    self._build_model_conf(),
+                    custom_persistent=self.custom_persistent,
+                ),
+                encoding="utf-8",
+            )
+
+            harness_config = HarnessConfig(
+                dsh_bin=self.dsh_conf.dsh_bin,
+                profile=self.profile,
+                patches=(*self.dsh_conf.patches, str(framework_patch)),
+                dsh_home=str(self.dsh_home),
+                cwd=str(self.runtime_cwd),
+                env=self.env,
+                initialize_timeout_seconds=self.dsh_conf.initialize_timeout_seconds,
+                request_timeout_seconds=self.dsh_conf.request_timeout_seconds,
+                shutdown_timeout_seconds=self.dsh_conf.shutdown_timeout_seconds,
+            )
+            client = DshClient(harness_config)
+            await client.start()
+            try:
+                model = self.dsh_conf.model
+                model_spec = model.to_spec() if model is not None else None
+                await client.initialize(
+                    cwd=str(self.runtime_cwd),
+                    model_spec=model_spec,
+                    timeout_seconds=self.dsh_conf.initialize_timeout_seconds,
+                )
+            except BaseException:
+                await client.stop()
+                raise
+            self._client = client
+            self._framework_dir = framework_dir
+        except BaseException:
+            shutil.rmtree(framework_dir, ignore_errors=True)
+            raise
+
+    async def run(self, run_input: DSHRunInput) -> AsyncIterator[Frame]:
+        if self._client is None:
+            raise RuntimeError("DSHRuntime is not initialized; call DSHAgent.init() first")
+
+        session_id = run_input.session_id
+        async with self._client.subscribe(session_id) as queue:
+            await self._client.request(
+                TRPC_PROMPT_HANDLER,
+                run_input.to_params(),
+                timeout_seconds=self.dsh_conf.request_timeout_seconds,
+            )
+
+            turn_error: str | None = None
+            while True:
+                notification = await queue.get()
+                method = notification.method
+                if method == TRANSPORT_CLOSED_METHOD:
+                    if turn_error is not None:
+                        break
+                    raise RuntimeError("DSH runtime transport closed during the turn")
+                payload = notification.payload
+                frame: Frame | None
+                if method == ASSISTANT_DELTA_METHOD:
+                    frame = DeltaFrame.from_payload(payload)
+                elif method == SESSION_EVENT_METHOD:
+                    frame = EventFrame.from_payload(payload)
+                    if frame is not None and turn_error is None:
+                        turn_error = self._turn_error(frame)
+                elif method == SESSION_STATUS_METHOD:
+                    frame = StatusFrame.from_payload(payload)
+                else:
+                    continue
+                if frame is None:
+                    continue
+                yield frame
+                if isinstance(frame, StatusFrame) and frame.status == "idle":
+                    break
+
+            if turn_error is not None:
+                raise RuntimeError(f"DSH turn failed: {turn_error}")
+
+    async def get_jsonl(self, session_id: str) -> str:
+        if self.custom_persistent:
+            raise RuntimeError("DSHRuntime.get_jsonl is unavailable when custom_persistent=True")
+        if self._client is None:
+            raise RuntimeError("DSHRuntime is not initialized")
+        result = await self._client.request(
+            TRPC_JSONL_HANDLER,
+            {"sessionId": session_id},
+            timeout_seconds=self.dsh_conf.request_timeout_seconds,
+        )
+        jsonl = result.get("jsonl")
+        if not isinstance(jsonl, str):
+            raise RuntimeError("session/trpc-jsonl response must contain a string jsonl")
+        return jsonl
+
+    async def destroy(self) -> None:
+        client = self._client
+        self._client = None
+        framework_dir = self._framework_dir
+        self._framework_dir = None
+        try:
+            if client is not None:
+                await client.stop()
+        finally:
+            if framework_dir is not None:
+                shutil.rmtree(framework_dir, ignore_errors=True)
+
+    def _build_model_conf(self) -> dict[str, Any] | None:
+        """Build the ``llm-pi-ai`` route for a managed provider.
+
+        Only ``openai``, ``openai-responses`` and ``anthropic`` are managed.
+        ``deepseek-official`` uses the base profile's native route, and any
+        other provider is expected to be registered by the user profile.
+        """
+
+        model = self.dsh_conf.model
+        if model is None:
+            return None
+        api = _MANAGED_PROVIDERS.get(model.provider)
+        if api is None:
+            return None
+
+        base_url = model.base_url
+        if base_url is None:
+            raise ValueError(f"DSHModel.base_url is required for provider {model.provider!r}")
+        return {
+            "id": "llm-pi-ai",
+            "config": {
+                "providers": {
+                    model.provider: {
+                        "api": api,
+                        "baseURL": base_url,
+                        "apiKeyEnv": "TRPC_DSH_API_KEY",
+                        "models": [{
+                            "id": model.model
+                        }],
+                    },
+                },
+            },
+        }
+
+    def _framework_patch(
+        self,
+        plugin_dir: Path,
+        model_conf: dict[str, Any] | None = None,
+        *,
+        custom_persistent: bool = False,
+    ) -> str:
+
+        def uri(name: str) -> str:
+            return (plugin_dir / name).resolve().as_uri()
+
+        patch: list[dict[str, Any]] = [{"id": "sdk-jsonrpc-server", "disabled": True}]
+        insert: list[dict[str, Any]] = []
+        if not custom_persistent:
+            patch.append({"id": "session-persistence-jsonl", "disabled": True})
+            insert.append({"id": "trpc-session-backend", "name": uri(_SESSION_BACKEND_PLUGIN)})
+        insert.extend([
+            {
+                "id": "trpc-request-context",
+                "name": uri("trpc-request-context.mjs")
+            },
+            {
+                "id": "trpc-jsonrpc-server",
+                "name": uri("trpc-jsonrpc-server.mjs")
+            },
+        ])
+        patch.append({"insert": insert})
+        if model_conf is not None:
+            patch.append(model_conf)
+        return yaml.safe_dump(patch, sort_keys=False, width=10000)
+
+    def _turn_error(self, frame: EventFrame) -> str | None:
+        """Return the diagnostic of a failed ``turn/end``, or ``None`` for normal events."""
+
+        if frame.event_type != "turn/end":
+            return None
+        data = frame.data
+        reason = data.get("reason")
+        if not isinstance(reason, dict) or reason.get("kind") != "error":
+            return None
+        error = reason.get("error")
+        if isinstance(error, dict):
+            message = error.get("message")
+            if isinstance(message, str) and message:
+                return message
+        return "unknown DSH turn error"
