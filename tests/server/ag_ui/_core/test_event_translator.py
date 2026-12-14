@@ -776,6 +776,16 @@ class TestCreateStateDeltaEvent:
 
         assert result.delta == [{"op": "add", "path": "/nested", "value": {"a": 1, "b": [2, 3]}}]
 
+    def test_internal_keys_are_filtered(self):
+        translator = EventTranslator()
+        result = translator._create_state_delta_event({
+            "key1": "val1",
+            "_trpc_graph_checkpoints": {"thread": "c1"},
+            "_trpc_dsh_session": "{\"type\":\"session\"}\n",
+        }, 400.0)
+
+        assert result.delta == [{"op": "add", "path": "/key1", "value": "val1"}]
+
 
 # ---------------------------------------------------------------------------
 # TestCreateStateSnapshotEvent
@@ -799,6 +809,16 @@ class TestCreateStateSnapshotEvent:
 
         assert isinstance(result, StateSnapshotEvent)
         assert result.snapshot == {}
+
+    def test_internal_keys_are_filtered(self):
+        translator = EventTranslator()
+        result = translator._create_state_snapshot_event({
+            "key1": "val1",
+            "_trpc_graph_checkpoints": {"thread": "c1"},
+            "_trpc_dsh_session": "{\"type\":\"session\"}\n",
+        }, 300.0)
+
+        assert result.snapshot == {"key1": "val1"}
 
 
 # ---------------------------------------------------------------------------
