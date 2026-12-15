@@ -27,6 +27,8 @@ from trpc_agent_sdk.events import Event
 from trpc_agent_sdk.exceptions import RunCancelledException
 from trpc_agent_sdk.log import logger
 from trpc_agent_sdk.sessions import session_key
+from trpc_agent_sdk.telemetry import CustomMetricsReporter
+from trpc_agent_sdk.telemetry import CustomTraceReporter
 from trpc_agent_sdk.types import Content
 from trpc_agent_sdk.types import FileData
 from trpc_agent_sdk.types import FunctionCall
@@ -162,6 +164,12 @@ class DSHAgent(BaseAgent):
             branch=ctx.branch,
         )
         cancel_event = await ctx.get_cancel_event()
+        trace_reporter = CustomTraceReporter(
+            agent_name=self.name,
+            model_prefix="dsh",
+            tool_description_prefix="DSH tool",
+        )
+        metrics_reporter = CustomMetricsReporter(agent_name=self.name, model_prefix="dsh")
 
         cancelled = False
         cancel_sent = False
@@ -169,6 +177,8 @@ class DSHAgent(BaseAgent):
             async for frame in runtime.run(run_input):
                 event = converter.convert(frame)
                 if event is not None:
+                    trace_reporter.trace_event(ctx, event)
+                    metrics_reporter.report_event(ctx, event)
                     yield event
                 # Cancellation checkpoint: one frame at a time, like the
                 # built-in agents. The first frame that arrives after the
@@ -512,10 +522,14 @@ class DSHAgent(BaseAgent):
 class _EventConverter:
     """Convert DSH frames into tRPC events for one invocation.
 
-    The converter keeps the ``callId`` to tool-name mapping produced by
-    ``tool/call`` events so later ``tool/result`` events can name the tool.
-    One instance must be used per invocation; the mapping must not be shared
-    across concurrent runs.
+    ``assistant/message`` is the model's complete response: its text,
+    reasoning, and tool-call blocks all become parts of one event, together
+    with the token usage, matching the terminal event of ``LlmAgent``.
+    ``tool/call`` is an execution-side frame and is not surfaced.
+    ``tool/result`` becomes a function-response event; the tool name comes from
+    the tool-call block converted with the assistant message. One instance must
+    be used per invocation; the mapping must not be shared across concurrent
+    runs.
     """
 
     def __init__(
@@ -545,24 +559,14 @@ class _EventConverter:
                 partial=True,
             )
         if isinstance(frame, EventFrame):
-            return self._session_event(frame.event_type, frame.data)
+            return self._session_event(frame)
         return None
 
-    def _session_event(self, event_type: str, data: JsonObject) -> Event | None:
-        if event_type == "assistant/message":
-            return self._assistant_message_event(data)
-        if event_type == "tool/call":
-            part = self._tool_call_part(data)
-            if part is None:
-                return None
-            return Event(
-                invocation_id=self._invocation_id,
-                author=self._author,
-                branch=self._branch,
-                content=Content(role="model", parts=[part]),
-                partial=False,
-            )
-        if event_type == "tool/result":
+    def _session_event(self, frame: EventFrame) -> Event | None:
+        data = frame.data
+        if frame.event_type == "assistant/message":
+            return self._assistant_message_event(frame)
+        if frame.event_type == "tool/result":
             part = self._tool_result_part(data)
             if part is None:
                 return None
@@ -575,7 +579,8 @@ class _EventConverter:
             )
         return None
 
-    def _assistant_message_event(self, data: dict[str, Any]) -> Event | None:
+    def _assistant_message_event(self, frame: EventFrame) -> Event | None:
+        data = frame.data
         message = data.get("message")
         if not isinstance(message, dict):
             return None
@@ -590,6 +595,10 @@ class _EventConverter:
                     parts.append(Part(text=block["text"]))
                 elif block_type == "reasoning" and isinstance(block.get("text"), str):
                     parts.append(Part(text=block["text"], thought=True))
+                elif block_type == "tool-call":
+                    part = self._tool_call_part(block)
+                    if part is not None:
+                        parts.append(part)
         if not parts:
             return None
         return Event(
@@ -598,14 +607,16 @@ class _EventConverter:
             branch=self._branch,
             content=Content(role="model", parts=parts),
             partial=False,
+            usage_metadata=frame.usage_metadata(),
+            interrupted=True if data.get("interrupted") is True else None,
         )
 
-    def _tool_call_part(self, data: dict[str, Any]) -> Part | None:
-        call_id = data.get("callId")
-        name = data.get("name")
+    def _tool_call_part(self, block: dict[str, Any]) -> Part | None:
+        call_id = block.get("id")
+        name = block.get("name")
         if not isinstance(call_id, str) or not isinstance(name, str):
             return None
-        arguments = data.get("arguments")
+        arguments = block.get("arguments")
         try:
             args = json.loads(arguments) if isinstance(arguments, str) and arguments else {}
         except json.JSONDecodeError:

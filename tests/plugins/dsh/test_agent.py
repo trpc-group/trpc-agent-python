@@ -9,6 +9,7 @@ import base64
 import json
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import trpc_agent_sdk.plugins.dsh._agent as agent_module
@@ -571,6 +572,35 @@ def test_turn_without_cancel_signal_completes_normally(tmp_path):
         assert runtime.cancels == []
         assert _partial_text(events) == "first"
         assert events[-1].actions.state_delta[TRPC_DSH_SESSION_KEY] == runtime.final_jsonl
+
+    asyncio.run(scenario())
+
+
+def test_events_are_reported_to_custom_telemetry_reporters(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+        )
+        agent._runtime = _FakeRuntime()
+        ctx = _PrepareContext(cancel_event=asyncio.Event())
+
+        with patch.object(agent_module, "CustomTraceReporter") as trace_reporter_cls, \
+                patch.object(agent_module, "CustomMetricsReporter") as metrics_reporter_cls:
+            trace_reporter = trace_reporter_cls.return_value
+            metrics_reporter = metrics_reporter_cls.return_value
+            events = [event async for event in agent._run_async_impl(ctx)]
+
+        trace_reporter_cls.assert_called_once_with(
+            agent_name="dsh_agent",
+            model_prefix="dsh",
+            tool_description_prefix="DSH tool",
+        )
+        metrics_reporter_cls.assert_called_once_with(agent_name="dsh_agent", model_prefix="dsh")
+        reported = [call.args[1] for call in trace_reporter.trace_event.call_args_list]
+        assert reported == events[:2]
+        assert [call.args[1] for call in metrics_reporter.report_event.call_args_list] == events[:2]
 
     asyncio.run(scenario())
 
@@ -1161,33 +1191,106 @@ def test_assistant_message_keeps_text_and_reasoning():
         }))
     assert event is not None
     assert event.partial is False
-    assert [part.text for part in event.content.parts] == ["plan", "answer"]
+    assert [part.text for part in event.content.parts if part.text] == ["plan", "answer"]
     assert event.content.parts[0].thought is True
+    assert event.content.parts[2].function_call.id == "c1"
 
 
-def test_tool_call_and_result_are_paired():
+def test_assistant_message_converts_tool_calls():
+    event = _convert(
+        _event_frame({
+            "type": "assistant/message",
+            "seq": 1,
+            "data": {
+                "message": {
+                    "content": [{
+                        "type": "tool-call",
+                        "id": "c1",
+                        "name": "lookup",
+                        "arguments": '{"key":"v"}'
+                    }]
+                },
+            },
+        }))
+    assert event is not None
+    function_call = event.content.parts[0].function_call
+    assert function_call.id == "c1"
+    assert function_call.name == "lookup"
+    assert function_call.args == {"key": "v"}
+
+
+def test_multiple_tool_calls_share_the_assistant_event():
+    event = _convert(
+        _event_frame({
+            "type": "assistant/message",
+            "data": {
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool-call",
+                            "id": "c1",
+                            "name": "lookup",
+                            "arguments": "{}"
+                        },
+                        {
+                            "type": "tool-call",
+                            "id": "c2",
+                            "name": "fetch",
+                            "arguments": '{"id":2}'
+                        },
+                    ]
+                },
+                "usage": {
+                    "inputTokens": 10,
+                    "outputTokens": 5,
+                    "totalTokens": 15
+                },
+            },
+        }))
+    assert event is not None
+    assert [part.function_call.id for part in event.content.parts] == ["c1", "c2"]
+    assert [part.function_call.name for part in event.content.parts] == ["lookup", "fetch"]
+    assert event.usage_metadata is not None
+    assert event.usage_metadata.total_token_count == 15
+
+
+def test_tool_call_frame_is_not_surfaced():
     converter = _converter()
-    call = converter.convert(
+    assert converter.convert(
         _event_frame({
             "type": "tool/call",
-            "seq": 1,
+            "seq": 2,
             "data": {
                 "callId": "c1",
                 "name": "lookup",
                 "arguments": '{"key":"v"}'
             },
+        })) is None
+
+
+def test_tool_result_uses_name_from_assistant_message():
+    converter = _converter()
+    converter.convert(
+        _event_frame({
+            "type": "assistant/message",
+            "seq": 1,
+            "data": {
+                "message": {
+                    "content": [{
+                        "type": "tool-call",
+                        "id": "c1",
+                        "name": "lookup",
+                        "arguments": "{}"
+                    }]
+                },
+            },
         }))
-    assert call is not None
-    function_call = call.content.parts[0].function_call
-    assert function_call.id == "c1"
-    assert function_call.name == "lookup"
-    assert function_call.args == {"key": "v"}
     assert converter._call_names == {"c1": "lookup"}
 
     result = converter.convert(
         _event_frame({
             "type": "tool/result",
-            "seq": 2,
+            "seq": 3,
             "data": {
                 "message": {
                     "toolCallId": "c1",
@@ -1208,6 +1311,41 @@ def test_tool_call_and_result_are_paired():
 def test_non_surface_events_are_ignored():
     assert _convert(_event_frame({"type": "turn/end", "seq": 9, "data": {}})) is None
     assert _convert(StatusFrame(status="idle")) is None
+
+
+def test_assistant_message_carries_usage_and_interrupted():
+    event = _convert(
+        _event_frame({
+            "type": "assistant/message",
+            "data": {
+                "message": {
+                    "content": [{
+                        "type": "text",
+                        "text": "partial"
+                    }],
+                    "source": {
+                        "kind": "model",
+                        "provider": "openai",
+                        "model": "m1"
+                    },
+                },
+                "usage": {
+                    "inputTokens": 2,
+                    "outputTokens": 3,
+                    "totalTokens": 5893,
+                    "cacheReadTokens": 5888,
+                },
+                "interrupted": True,
+            },
+        }))
+    assert event is not None
+    assert event.interrupted is True
+    usage = event.usage_metadata
+    assert usage is not None
+    assert usage.prompt_token_count == 5890
+    assert usage.candidates_token_count == 3
+    assert usage.total_token_count == 5893
+    assert usage.cache_read_input_tokens == 5888
 
 
 def test_custom_persistent_skips_session_state(tmp_path):
@@ -1235,6 +1373,8 @@ class _PrepareContext:
     def __init__(self, cancel_event=None, cancelled=False, steering=None):
         self.app_name = "demo"
         self.user_id = "u1"
+        self.agent_name = "dsh_agent"
+        self.agent = type("_Agent", (), {"name": "dsh_agent", "instruction": None})()
         self.user_content = _text("question")
         self.run_config = None
         self.session = type("_Session", (), {"id": "s1", "state": {}})()
