@@ -292,3 +292,44 @@ class TestBaseAgentTracing:
         assert (mock_trace_agent.call_args.kwargs["error_message"] == "simulated mid-stream network interruption")
         assert mock_trace_agent.call_args.kwargs["agent_action"] == "[INTERRUPTED]\nHello, world"
         assert mock_report.call_args.kwargs["error_type"] == "STREAMING_ERROR"
+
+    def test_hidden_content_event_does_not_set_ttft(self, invocation_context):
+        clock = {"now": 10.0}
+
+        class HiddenThenVisibleAgent(BaseAgent):
+
+            async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+                yield Event(
+                    invocation_id=ctx.invocation_id,
+                    author="user",
+                    branch=ctx.branch,
+                    content=Content(parts=[Part(text="[USER STEERING] hidden")]),
+                    visible=False,
+                )
+                clock["now"] = 15.0
+                yield Event(
+                    invocation_id=ctx.invocation_id,
+                    author=self.name,
+                    branch=ctx.branch,
+                    content=Content(parts=[Part(text="visible answer")]),
+                )
+                clock["now"] = 20.0
+
+        agent = HiddenThenVisibleAgent(name="hidden_then_visible_agent")
+        ctx = invocation_context.model_copy(update={"agent": agent})
+
+        async def run():
+            events = []
+            async for event in agent.run_async(ctx):
+                events.append(event)
+            return events
+
+        with patch("trpc_agent_sdk.agents._base_agent.report_invoke_agent") as mock_report, \
+             patch("trpc_agent_sdk.agents._base_agent.trace_agent"), \
+             patch("trpc_agent_sdk.agents._base_agent.tracer"), \
+             patch("trpc_agent_sdk.agents._base_agent.time") as mock_time:
+            mock_time.monotonic.side_effect = lambda: clock["now"]
+            events = asyncio.run(run())
+
+        assert len(events) == 2
+        assert mock_report.call_args.kwargs["ttft_s"] == pytest.approx(5.0)

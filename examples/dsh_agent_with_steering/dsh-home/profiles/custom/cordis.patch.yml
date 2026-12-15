@@ -1,0 +1,13 @@
+# Custom DSH profile for the DSHAgent steering example.
+#
+# DSHAgent generates the `llm-pi-ai` route from DSHConfig.model when its
+# provider is openai, openai-responses or anthropic, so this profile only needs
+# the bundle composition plus one local tool plugin.
+#
+# `weather-tool` is a local file plugin: `./plugins/weather-tool.mjs` is
+# resolved relative to this file. It gives the steering demo a deterministic
+# slow tool, so "steer while a tool is running" does not depend on the model's
+# choice.
+- insert:
+    - id: weather-tool
+      name: './plugins/weather-tool.mjs'

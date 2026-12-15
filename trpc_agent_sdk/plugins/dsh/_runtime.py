@@ -16,6 +16,7 @@ from typing import Any
 import yaml
 
 from deepseek_harness import HarnessConfig
+from deepseek_harness import JsonObject
 
 from trpc_agent_sdk.log import logger
 
@@ -33,6 +34,7 @@ from ._protocol import TRANSPORT_CLOSED_METHOD
 from ._protocol import TRPC_CANCEL_HANDLER
 from ._protocol import TRPC_JSONL_HANDLER
 from ._protocol import TRPC_PROMPT_HANDLER
+from ._protocol import TRPC_STEER_HANDLER
 from ._protocol import StatusFrame
 
 _COMMON_PLUGIN_NAMES = (
@@ -211,6 +213,35 @@ class DSHRuntime:
             session_id,
         )
         return None
+
+    async def steer(self, session_id: str, content_blocks: list[JsonObject]) -> bool:
+        """Queue one user message into the running turn of one session.
+
+        DSH claims the message at the start of the next step and appends it as
+        a ``user/message`` event, so the next model request sees it. Returns
+        whether the server still had a running turn to steer. A failed request
+        is logged and reported as not accepted.
+        """
+
+        if self._client is None:
+            raise RuntimeError("DSHRuntime is not initialized")
+        try:
+            result = await self._client.request(
+                TRPC_STEER_HANDLER,
+                {
+                    "sessionId": session_id,
+                    "contentBlocks": content_blocks
+                },
+                timeout_seconds=self.dsh_conf.request_timeout_seconds,
+            )
+        except Exception:  # pylint: disable=broad-except
+            logger.warning(
+                "Failed to send DSH steering for session %s",
+                session_id,
+                exc_info=True,
+            )
+            return False
+        return result.get("accepted") is True
 
     async def get_jsonl(self, session_id: str) -> str:
         if self.custom_persistent:
