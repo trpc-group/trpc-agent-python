@@ -568,7 +568,7 @@ trpc_agent_sdk/
 `Session.state` 里的内部键，也不从包入口导出；用户需要检查快照时直接读
 `Session.state["_trpc_dsh_session"]`。
 
-`_protocol.py` 同时集中定义 JSON-RPC 的 handler 常量和通知名：`INITIALIZE_HANDLER`、`TRPC_PROMPT_HANDLER`、`TRPC_CANCEL_HANDLER`、`TRPC_JSONL_HANDLER`，以及 `ASSISTANT_DELTA_METHOD`、`SESSION_EVENT_METHOD`、`SESSION_STATUS_METHOD`。`_client.py` / `_runtime.py` 从 `._protocol` import，不再散落字符串字面量。
+`_protocol.py` 同时集中定义 JSON-RPC 的 handler 常量和通知名：`INITIALIZE_HANDLER`、`TRPC_PROMPT_HANDLER`、`TRPC_CANCEL_HANDLER`、`TRPC_STEER_HANDLER`、`TRPC_JSONL_HANDLER`，以及 `ASSISTANT_DELTA_METHOD`、`SESSION_EVENT_METHOD`、`SESSION_STATUS_METHOD`。`_client.py` / `_runtime.py` 从 `._protocol` import，不再散落字符串字面量。
 
 JS 插件通过 `Path(__file__).parent / "dsh_plugins"` 定位，`DSHRuntime.init()` 把它们复制到
 profile 下的临时目录，再通过 `framework.patch.yml` 注入；打包时要确保 `.mjs` 跟着
@@ -701,7 +701,7 @@ class DSHAgent(BaseAgent):
         return run_input
 ```
 
-`init()` / `destroy()` 是应用生命周期，不是每轮调用。`_run_async_impl` 只做编排：先 `ctx.raise_if_cancelled()` 做入口检查，再 `_prepare_run()` 构造本轮 `DSHRunInput`，再创建本轮专属的 `_EventConverter`，把 runtime 产出的 `Frame` 转成 tRPC Event；每收到一个 frame 检查一次 `ctx.get_cancel_event()`，置位就发 `session/trpc-cancel`（见下面「取消」）。`custom_persistent=False` 时，正常完成或 `runtime.run()` 抛错后调 `session/trpc-jsonl` 取回最终 JSONL，放进不可见 Event 的 `actions.state_delta`，由 Runner 写回 `Session.state`；调用方提前停止消费或任务取消时，Runner 已经退栈，不会继续消费新的 Event，这两种场景不在当前支持范围。`custom_persistent=True` 时不读也不写 `Session.state`，prompt 不带 `jsonl`，结束后也不调 `get_jsonl()`。`DSHRunInput` 本身就是 `session/trpc-prompt` 的请求对象，不再额外定义 `TrpcPromptRequest`。
+`init()` / `destroy()` 是应用生命周期，不是每轮调用。`_run_async_impl` 只做编排：先 `ctx.raise_if_cancelled()` 做入口检查，再 `_prepare_run()` 构造本轮 `DSHRunInput`，再创建本轮专属的 `_EventConverter`，把 runtime 产出的 `Frame` 转成 tRPC Event；每收到一个 frame 检查一次 `ctx.get_cancel_event()`，置位就发 `session/trpc-cancel`（见下面「取消」），同一个检查点上也调 `ctx.consume_steering()`，有内容就发 `session/trpc-steer`（见下面「Steering」）。`custom_persistent=False` 时，正常完成或 `runtime.run()` 抛错后调 `session/trpc-jsonl` 取回最终 JSONL，放进不可见 Event 的 `actions.state_delta`，由 Runner 写回 `Session.state`；调用方提前停止消费或任务取消时，Runner 已经退栈，不会继续消费新的 Event，这两种场景不在当前支持范围。`custom_persistent=True` 时不读也不写 `Session.state`，prompt 不带 `jsonl`，结束后也不调 `get_jsonl()`。`DSHRunInput` 本身就是 `session/trpc-prompt` 的请求对象，不再额外定义 `TrpcPromptRequest`。
 
 `_prepare_run()` 负责默认值和校验：托管模式从 `Session.state[TRPC_DSH_SESSION_KEY]` 读上一轮快照，首轮没有这个 key 时按空串处理；用户自管模式始终把 `jsonl` 置为 `None`。`content_blocks` 的默认转换支持 text、inline_data 和 base64 data URI；不支持的 `file_data` 只打 warning 并跳过该 part，不中断本轮。构造完 `DSHRunInput` 后交给可选的 `custom_dsh_input`，最后统一校验 `session_id`、`content_blocks`、`jsonl`、`cwd`、`meta`；`to_params()` 只做字段映射，不再承担校验。
 
@@ -748,6 +748,44 @@ DSHAgent._run_async_impl                     DSHRuntime            dsh server
 - `session/trpc-cancel` 是本地同步调用，`agent.cancel()` 没有异步失败路径；响应里的 `accepted` 是判断 run 是否还在的唯一信号：`true` 才把这一轮标记为取消，`false` 表示 run 已结算，按正常完成收尾；请求失败只 log，也按正常完成收尾。DSH 进程卡死属于系统异常，由上层退出/重启处理，插件不额外加 cancel 超时或恢复逻辑。
 - `asyncio.CancelledError` / `GeneratorExit`（`task.cancel()`、客户端断连、调用方 `break`）不在支持范围：generator 已经关闭，yield 不出去，也不会再检查取消信号，DSH 那一轮会在子进程里跑完。
 - `custom_persistent=True` 时取消流程相同，只是结尾不取 JSONL，`handle.dispose()` 会 close 用户的 persistence handle。
+
+**Steering。**
+
+DSH 的插话原语是 `agent.steer(message)`，等价于 `send(message, "next-step", true)`：消息进 inbox 的 next-step 队列，不打断正在跑的 step。turn loop 在每个 step 开头 claim inbox（`next-turn` 优先，其次 `next-step`），claim 到的消息作为 `user/message` 追加进事件流，下一次模型请求就能看到。一个 step 跑完本来该结束 turn 时，只要 next-step 队列非空，DSH 就不走 turn-stopping，而是再开一个 step——所以即使模型打算在这一步收尾，也会为插话再跑一步，turn 仍然以 `turn/end completed` 正常收尾。`preStep` 里 claim 是第一句同步代码，step 一旦开始就没有机会再往这次模型请求里塞消息，`agent.inject()` 也只是不进 wakeup 的同一个 next-step 队列。
+
+Python 侧跟取消共用同一个检查点，不另起 task：`_run_async_impl` 每收到一个 frame 调一次 `ctx.consume_steering()`（队列里攒下的消息会合并成一条 `Content`），拿到内容就 `mark_steering_content()` 打上框架的 steering marker，转成 content blocks 发 `session/trpc-steer`；server 调 `agent.steer()` 并同步回 `{ accepted }`。DSH 收下之后，agent 再 yield 一条 `author="user"`、`visible=False` 的 steering Event，Runner 把它落进 session，客户端事件流里看不到。
+
+```text
+DSHAgent._run_async_impl                     DSHRuntime            dsh server
+        │                                        │                     │
+        ├── async for frame in run() ───────────►│── trpc-prompt ─────►│
+        │◄── frame ──────────────────────────────│◄── notifications ───│
+        │    yield event                         │                     │
+        │    consume_steering()                  │                     │
+        │      └─ 有内容 ── steer(sid, blocks) ─►│── trpc-steer ──────►│ agent.steer(msg)
+        │                                        │◄── { accepted } ────│
+        │    yield 不可见 steering event          │                     │
+        │◄── frame ──────────────────────────────│◄── user/message ────│ 下一个 step claim
+        │◄── frame ──────────────────────────────│◄── notifications ───│
+        │    for 结束                             │◄── status idle ─────│
+        └── get_jsonl(sid) → 落快照               │                     │
+```
+
+| steering 进队列的时机 | 实际行为 |
+|---|---|
+| 流式输出中 | 下一个 frame 到达时发出；当前 step 写完后 DSH 再开一个 step，模型按新指令回答 |
+| 工具调用事件之后、工具返回之前 | `tool/call` 这个 frame 的检查点就发出，工具还在跑；DSH 在下一个 step 开头 claim，工具结果和插话进同一个模型请求 |
+| 工具返回之后 | `tool/result` 这个 frame 的检查点发出，DSH 那时已经开了下一个 step 并 claim 过空队列，插话由再下一个 step 带上，模型会先基于工具结果回答一次 |
+| turn 已结束（收到 `status idle`） | 不消费队列，消息留在 Runner 的队列里随 run 结束丢弃，不会发给 DSH |
+| cancel 已置位 | cancel 优先：不再消费队列，steering 留在 Runner 的队列里随 run 结束丢弃 |
+| server 回 `{ accepted: false }` 或请求失败 | 只打 warning，不落 tRPC steering Event——模型没看到的内容不进 session |
+| 内容转不出 content blocks | 同上，只打 warning |
+
+- Runner 直接透传 agent 的事件（`async for event in agent.run_async(ctx)`，中间没有缓冲 task），消费方循环体跑完才向 agent 要下一个事件，`DSHAgent` 这才会恢复执行 `yield` 后面的检查点。所以消费方在循环体里 `await send_steering()` 的话，消息一定先于这个 frame 的检查点进队列；示例都是这种 inline 写法，插话因此在工具执行期间就送达。从另一个 task 发、或者等 `tool/result` 事件之后才发，就落在「工具返回之后」那一行。
+
+- 发给 DSH 的内容和落在 tRPC session 里的是同一份带 marker 的内容（`[USER STEERING …]`），模型能区分这是运行中追加的输入，下一轮 resume 也还在 DSH 历史里。
+- 插话不改变本轮的收尾路径：正常跑完就落快照、正常返回，不抛异常。
+- `custom_persistent=True` 时流程相同，steering 一样进 DSH 的 `user/message`，只是结尾不取 JSONL。
 
 `_EventConverter` 和 `DSHAgent` 放在同一个 `_agent.py` 里，位置在 `DSHAgent` 之后。每轮 invocation 创建一个实例，持有 `invocation_id` / `author` / `branch` 和 `callId → tool name` 的映射：`tool/call` 先到，写入映射并产出 `FunctionCall` part；`tool/result` 后到，按 `callId` 查名字并产出 `FunctionResponse` part。映射不能挂到 `DSHAgent` 上——agent 跨 invocation 复用，并发 run 会互相污染。
 
@@ -1089,6 +1127,8 @@ session/trpc-prompt    带 meta + contentBlocks + cwd 进来，同步返回 rece
                        输出走通知：session.assistant.delta / session.event / session.status
 session/trpc-cancel    中断当前 session 在跑的 turn，只发信号；
                        结算仍然走 session.status idle
+session/trpc-steer     往当前 session 在跑的 turn 里追加一条用户消息，
+                       DSH 在下一个 step claim；同步返回 { accepted }
 session/trpc-jsonl     返回当前 session 的权威 JSONL 快照；
                        只在 custom_persistent=False 时使用
 ```
@@ -1099,11 +1139,11 @@ session/trpc-jsonl     返回当前 session 的权威 JSONL 快照；
 
 - transport 复用 `JsonRpcLineTransport` 的 stdio 按行分帧
 - 不复用 `HarnessSdkJsonRpcServer`。它的构造函数绑定 notification 语义和一次性 `initialize` 的 session 管理；我们需要每轮指定模型参数、由请求携带 JSONL 快照，继承会把这些不需要的行为一起带进来，还会让同一个 session 同时挂在官方的 `sessions` map 和我们的 `runs` map 上
-- 按官方 server 的 handle 分发方式写出 `TrpcJsonRpcServer`，只保留自己的 `initialize` / `shutdown`，新增 `session/trpc-prompt` / `session/trpc-cancel` / `session/trpc-jsonl`
+- 按官方 server 的 handle 分发方式写出 `TrpcJsonRpcServer`，只保留自己的 `initialize` / `shutdown`，新增 `session/trpc-prompt` / `session/trpc-cancel` / `session/trpc-steer` / `session/trpc-jsonl`
 - 复用官方 `session.event` / `session.status` 通知；额外订阅 `agent/assistant-stream`，转成 `session.assistant.delta`
 - response 保持“一个 id 一个 response”：`session/trpc-prompt` 只回 receipt，一轮的输出和结束都走通知，不再扩展出多帧 response
 
-DSHAgent 走 `session/trpc-prompt` / `session/trpc-cancel` / `session/trpc-jsonl`；`session.event` / `session.status` 继续使用。官方其余方法不暴露。
+DSHAgent 走 `session/trpc-prompt` / `session/trpc-cancel` / `session/trpc-steer` / `session/trpc-jsonl`；`session.event` / `session.status` 继续使用。官方其余方法不暴露。
 
 整体架构、调用时序和 Python 侧设计见上一节 `### DSHAgent`；这一节只讲 JS 侧的插件实现和协议。
 
@@ -1117,6 +1157,7 @@ export function apply(ctx: Context): void
 class TrpcJsonRpcServer {
   handleRequest('session/trpc-prompt', params): Promise<{ messageId: string }>
   handleRequest('session/trpc-cancel', params): Promise<{ accepted: boolean }>
+  handleRequest('session/trpc-steer', params): Promise<{ accepted: boolean }>
   handleRequest('session/trpc-jsonl', params): Promise<{ jsonl: string }>
   startRun(params: TrpcPromptParams): Promise<{ messageId: string }>
 }
@@ -1160,6 +1201,8 @@ class TrpcRequestContext {
 
 `session/trpc-cancel` 只做一件事：从 `runs` 里取出这一轮的 `RunSession`，调 `agent.cancel({ kind: 'user' })`，同步回 `{ accepted: true }`。`runs` 里没有这个 session，或者 `start()` 还没跑完（`run.started` 为 false），就回 `{ accepted: false }`，不抛错，调用方按幂等处理。Python 侧只在收到第一个 frame 之后才发 cancel，那时 `run.started` 必然已经是 true。取消后的 settle、`turn/end aborted` 和快照语义见上一节的「取消」。
 
+`session/trpc-steer` 走同一套 `runs` 查找：拿到 `RunSession` 后把 `contentBlocks` 交给同一个 `RunSession._durablePromptContent()`（带 base64 的 image/file block 先换成 attachment 引用），再确认 `runs` 里还是同一个未 disposed 的 run，用 `createUserMessage({ content, source: { kind: 'user' } })` 包成用户消息，调 `run.agent.steer(message)`，回 `{ accepted: true }`。`contentBlocks` 预处理是异步的，期间 turn 可能已经结算，所以 `agent.steer()` 前会重新确认 run 还在，已结算就回 `{ accepted: false }`，不向已结束的 run 追加消息。`runs` 里没有这个 session 或 `run.started` 为 false 时同样回 `{ accepted: false }`。`steer()` 只把消息放进 next-step inbox，不打断正在跑的 step；claim 的时机、`user/message` 追加和本轮多一条 assistant message 的语义见上一节的「Steering」。
+
 协议侧的类型：
 
 ```ts
@@ -1178,6 +1221,17 @@ interface TrpcPromptResult {
 
 interface TrpcCancelResult {
   /** false 表示 server 上已经没有这一轮的 run（已结算或还没开始），调用方按幂等处理 */
+  accepted: boolean
+}
+
+interface TrpcSteerParams {
+  sessionId: string
+  /** 与 session/trpc-prompt 同一套 content blocks */
+  contentBlocks: ContentBlock[]
+}
+
+interface TrpcSteerResult {
+  /** false 表示 server 上已经没有这一轮的 run（已结算或还没开始），调用方不落 steering event */
   accepted: boolean
 }
 

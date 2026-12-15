@@ -44,6 +44,8 @@ class _FakeRuntime:
         self.final_jsonl = ""
         self.cancels = []
         self.cancel_result = True
+        self.steers = []
+        self.steer_accepted = True
 
     async def init(self):
         self.initialized = True
@@ -98,6 +100,10 @@ class _FakeRuntime:
         self.cancels.append(session_id)
         return self.cancel_result
 
+    async def steer(self, session_id, content_blocks):
+        self.steers.append((session_id, content_blocks))
+        return self.steer_accepted
+
 
 class _FailingRuntime(_FakeRuntime):
 
@@ -134,6 +140,33 @@ class _CancellableRuntime(_FakeRuntime):
 
         yield DeltaFrame(kind="text", text="partial")
         await self.release.wait()
+        yield StatusFrame(status="idle")
+
+
+class _SteerableRuntime(_FakeRuntime):
+    """Holds the turn open until the test releases the next frame."""
+
+    def __init__(self):
+        super().__init__()
+        self.release = asyncio.Event()
+
+    async def run(self, run_input):
+        self.requests.append(run_input)
+        self.final_jsonl = run_input.jsonl or self._create_jsonl(run_input)
+
+        yield DeltaFrame(kind="text", text="a")
+        await self.release.wait()
+        yield DeltaFrame(kind="text", text="b")
+        yield StatusFrame(status="idle")
+
+
+class _IdleOnlyRuntime(_FakeRuntime):
+    """Ends the turn without any frame the steering checkpoint could read."""
+
+    async def run(self, run_input):
+        self.requests.append(run_input)
+        self.final_jsonl = run_input.jsonl or self._create_jsonl(run_input)
+
         yield StatusFrame(status="idle")
 
 
@@ -618,6 +651,237 @@ def test_runner_cancel_run_persists_jsonl_and_yields_cancelled_event(tmp_path):
     asyncio.run(scenario())
 
 
+def _hidden_steering_events(events):
+    return [event for event in events if event.author == "user" and not event.visible]
+
+
+def test_steering_is_sent_to_runtime_and_recorded_as_hidden_event(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+
+        events = [event async for event in agent._run_async_impl(_PrepareContext(steering=_text("also check Beijing")))]
+
+        assert len(runtime.steers) == 1
+        session_id, blocks = runtime.steers[0]
+        assert session_id == "session:demo:u1:s1"
+        texts = [block["text"] for block in blocks]
+        assert texts[0].startswith("[USER STEERING")
+        assert texts[1] == "also check Beijing"
+        assert texts[-1] == "[/USER STEERING]"
+
+        steering_events = _hidden_steering_events(events)
+        assert len(steering_events) == 1
+        assert steering_events[0].content.parts[1].text == "also check Beijing"
+        assert events[-1].actions.state_delta[TRPC_DSH_SESSION_KEY] == runtime.final_jsonl
+
+    asyncio.run(scenario())
+
+
+def test_invalid_steering_inline_data_is_dropped(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+
+        content = Content(
+            role="user",
+            parts=[Part(inline_data=Blob(mime_type="image/png", data=b""))],
+        )
+        ctx = _PrepareContext(steering=content)
+        events = [event async for event in agent._run_async_impl(ctx)]
+
+        assert runtime.steers == []
+        assert ctx.steering is None
+        assert _hidden_steering_events(events) == []
+        assert events[-1].actions.state_delta[TRPC_DSH_SESSION_KEY] == runtime.final_jsonl
+
+    asyncio.run(scenario())
+
+
+def test_steering_with_only_unsupported_file_is_dropped(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+
+        content = Content(
+            role="user",
+            parts=[
+                Part(file_data=FileData(
+                    file_uri="file:///tmp/a.pdf",
+                    mime_type="application/pdf",
+                )),
+            ],
+        )
+        ctx = _PrepareContext(steering=content)
+        events = [event async for event in agent._run_async_impl(ctx)]
+
+        assert runtime.steers == []
+        assert ctx.steering is None
+        assert _hidden_steering_events(events) == []
+        assert events[-1].actions.state_delta[TRPC_DSH_SESSION_KEY] == runtime.final_jsonl
+
+    asyncio.run(scenario())
+
+
+def test_steering_not_accepted_is_not_recorded(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+        )
+        runtime = _FakeRuntime()
+        runtime.steer_accepted = False
+        agent._runtime = runtime
+
+        events = [event async for event in agent._run_async_impl(_PrepareContext(steering=_text("also check Beijing")))]
+
+        assert len(runtime.steers) == 1
+        assert _hidden_steering_events(events) == []
+
+    asyncio.run(scenario())
+
+
+def test_cancel_wins_over_steering(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+
+        cancel_event = asyncio.Event()
+        cancel_event.set()
+        ctx = _PrepareContext(cancel_event=cancel_event, steering=_text("also check Beijing"))
+        with pytest.raises(RunCancelledException, match="was cancelled"):
+            async for _ in agent._run_async_impl(ctx):
+                pass
+
+        assert runtime.cancels == ["session:demo:u1:s1"]
+        assert runtime.steers == []
+        assert ctx.steering is not None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cancel_result", [False, None], ids=["accepted-false", "request-failed"])
+def test_cancel_request_without_acceptance_drops_steering(tmp_path, cancel_result):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+        )
+        runtime = _FakeRuntime()
+        runtime.cancel_result = cancel_result
+        agent._runtime = runtime
+
+        cancel_event = asyncio.Event()
+        cancel_event.set()
+        ctx = _PrepareContext(cancel_event=cancel_event, steering=_text("also check Beijing"))
+        events = [event async for event in agent._run_async_impl(ctx)]
+
+        assert runtime.cancels == ["session:demo:u1:s1"]
+        assert runtime.steers == []
+        assert ctx.steering is not None
+        assert _hidden_steering_events(events) == []
+        assert events[-1].actions.state_delta[TRPC_DSH_SESSION_KEY] == runtime.final_jsonl
+
+    asyncio.run(scenario())
+
+
+def test_steering_after_idle_is_not_consumed(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+        )
+        runtime = _IdleOnlyRuntime()
+        agent._runtime = runtime
+
+        ctx = _PrepareContext(steering=_text("too late"))
+        events = [event async for event in agent._run_async_impl(ctx)]
+
+        assert runtime.steers == []
+        assert ctx.steering is not None
+        assert _hidden_steering_events(events) == []
+
+    asyncio.run(scenario())
+
+
+def test_runner_send_steering_reaches_runtime(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path, base_url="http://localhost", api_key="key"),
+        )
+        runtime = _SteerableRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        session_service = InMemorySessionService()
+        session_id = "s1"
+        await session_service.create_session(
+            app_name="demo",
+            user_id="u1",
+            session_id=session_id,
+        )
+        runner = Runner(app_name="demo", agent=agent, session_service=session_service)
+
+        first_event = asyncio.Event()
+        events = []
+
+        async def consume():
+            async for event in runner.run_async(
+                    user_id="u1",
+                    session_id=session_id,
+                    new_message=_text("weather"),
+            ):
+                events.append(event)
+                first_event.set()
+
+        task = asyncio.create_task(consume())
+        await first_event.wait()
+        status = await runner.send_steering(
+            user_id="u1",
+            session_id=session_id,
+            content=_text("also check Beijing"),
+        )
+        assert status.ok
+        runtime.release.set()
+        await task
+
+        assert _partial_text(events) == "ab"
+        assert len(runtime.steers) == 1
+        assert runtime.steers[0][1][1]["text"] == "also check Beijing"
+
+        # Runner persists the hidden event without yielding it to the client.
+        assert _hidden_steering_events(events) == []
+        session = await session_service.get_session(app_name="demo", user_id="u1", session_id=session_id)
+        assert len(_hidden_steering_events(session.events)) == 1
+
+    asyncio.run(scenario())
+
+
 def test_inline_image_is_sent_to_runtime(tmp_path):
 
     async def scenario():
@@ -968,7 +1232,7 @@ def test_custom_persistent_skips_session_state(tmp_path):
 
 class _PrepareContext:
 
-    def __init__(self, cancel_event=None, cancelled=False):
+    def __init__(self, cancel_event=None, cancelled=False, steering=None):
         self.app_name = "demo"
         self.user_id = "u1"
         self.user_content = _text("question")
@@ -978,6 +1242,7 @@ class _PrepareContext:
         self.branch = None
         self.cancel_event = cancel_event
         self.cancelled = cancelled
+        self.steering = steering
 
     async def raise_if_cancelled(self):
         if self.cancelled:
@@ -985,6 +1250,10 @@ class _PrepareContext:
 
     async def get_cancel_event(self):
         return self.cancel_event
+
+    async def consume_steering(self):
+        content, self.steering = self.steering, None
+        return content
 
 
 def test_custom_persistent_rejects_callback_jsonl(tmp_path):

@@ -18,6 +18,7 @@ from deepseek_harness import JsonObject
 INITIALIZE_HANDLER = "initialize"  # handshake: cwd + default model
 TRPC_PROMPT_HANDLER = "session/trpc-prompt"  # submit one turn
 TRPC_CANCEL_HANDLER = "session/trpc-cancel"  # abort the in-flight turn
+TRPC_STEER_HANDLER = "session/trpc-steer"  # queue one user message into the running turn
 TRPC_JSONL_HANDLER = "session/trpc-jsonl"  # fetch the final session JSONL
 
 # Notifications consumed by DSHRuntime.

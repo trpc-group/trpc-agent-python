@@ -11,7 +11,7 @@ This capability has been integrated into all Agents provided by the framework. C
 | Single Agent | `LlmAgent` | ✅ | ✅ | Checkpoints set at LLM streaming output, tool execution, and other locations |
 | Single Agent | `LangGraphAgent` | ✅ | ✅ | Steering is consumed by a user-defined graph node |
 | Single Agent | `ClaudeAgent` | ✅ | ✅ | Checkpoints set during claude-sdk streaming output |
-| Single Agent | `DSHAgent` | ✅ | — | The cancel signal becomes `session/trpc-cancel`, and DSH aborts the running turn |
+| Single Agent | `DSHAgent` | ✅ | ✅ | The cancel signal becomes `session/trpc-cancel` and DSH aborts the running turn; steering becomes `session/trpc-steer` and DSH claims it at the next step |
 | Single Agent | `TrpcRemoteA2aAgent` | ✅ | — | Steering is decided by the remote A2A service |
 | Multi Agent | `ChainAgent` | ✅ | ❌ | Sequential execution leaves no unique target for the correction |
 | Multi Agent | `ParallelAgent` | ✅ | ❌ | Several Agents run concurrently, so the target is ambiguous |
@@ -642,6 +642,8 @@ DSHAgent turns the tRPC cancel signal into a DSH turn abort: it checks the cance
 
 Cancellation is delivered on the next frame: no frames arrive while a tool runs, so the turn is aborted after the tool returns. `task.cancel()` and client disconnects (`CancelledError` / `GeneratorExit`) are out of scope.
 
+Steering is checked on the same per-frame cadence: when the queue holds a message, DSHAgent sends `session/trpc-steer`, and DSH claims it at the start of the next step and appends it as a `user/message`, so the next model request sees it; a hidden steering Event is persisted on the tRPC side at the same time. Steering does not interrupt the step in flight. Which step picks it up depends on when it reaches DSH: sent after the tool call event and before the tool returns, DSH claims it at the start of the next step, so the tool result and the steering go into the same model request; sent after the tool returned, DSH has already opened the next step, so it waits one more step. Steering that arrives after the turn ended (idle) is dropped. When cancel and steering arrive together, cancel wins.
+
 **Usage example:**
 
 ```python
@@ -653,10 +655,26 @@ async def run_with_cancel():
     await asyncio.sleep(1)
     await runner.cancel_run_async(user_id, session_id, timeout=30)
     await task
+
+# Run with steering support
+async def run_with_steering():
+    task = asyncio.create_task(run_agent())
+    await asyncio.sleep(1)
+    status = await runner.send_steering(
+        user_id=user_id,
+        session_id=session_id,
+        content=Content(role="user", parts=[Part(text="also check Beijing")]),
+    )
+    if status.ok:
+        print("steering queued")
+    else:
+        print(f"steering rejected: {status.error_msg}")
+    await task
 ```
 
 **Full examples:**
 - Cancel: [examples/dsh_agent_with_cancel](../../../examples/dsh_agent_with_cancel/README.md)
+- Steering: [examples/dsh_agent_with_steering](../../../examples/dsh_agent_with_steering/README.md)
 
 ### TeamAgent
 
