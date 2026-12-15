@@ -14,6 +14,7 @@ from trpc_agent_sdk.plugins.dsh import DSHConfig
 from trpc_agent_sdk.plugins.dsh import DSHModel
 from trpc_agent_sdk.plugins.dsh._protocol import EventFrame
 from trpc_agent_sdk.plugins.dsh._protocol import TRPC_CANCEL_HANDLER
+from trpc_agent_sdk.plugins.dsh._protocol import TRPC_STEER_HANDLER
 from trpc_agent_sdk.plugins.dsh._runtime import DSHRuntime
 
 
@@ -255,10 +256,10 @@ def test_turn_error_ignores_normal_events(tmp_path):
 
 class _RecordingClient:
 
-    def __init__(self, error=None, result=None):
+    def __init__(self, error=None, result=None, accepted=True):
         self.requests = []
         self.error = error
-        self.result = {"accepted": True} if result is None else result
+        self.result = {"accepted": accepted} if result is None else result
 
     async def request(self, method, params, *, timeout_seconds=None):
         self.requests.append((method, params, timeout_seconds))
@@ -327,5 +328,59 @@ def test_cancel_logs_request_failure(tmp_path):
 
         assert result is None
         assert client.requests == [(TRPC_CANCEL_HANDLER, {"sessionId": "session:demo:u1:s1"}, None)]
+
+    asyncio.run(scenario())
+
+
+def test_steer_sends_trpc_steer(tmp_path):
+
+    async def scenario():
+        runtime = _runtime(tmp_path)
+        client = _RecordingClient()
+        runtime._client = client
+        blocks = [{"type": "text", "text": "also check Beijing"}]
+
+        assert await runtime.steer("session:demo:u1:s1", blocks) is True
+        assert client.requests == [(
+            TRPC_STEER_HANDLER,
+            {
+                "sessionId": "session:demo:u1:s1",
+                "contentBlocks": blocks
+            },
+            None,
+        )]
+
+    asyncio.run(scenario())
+
+
+def test_steer_reports_not_accepted(tmp_path):
+
+    async def scenario():
+        runtime = _runtime(tmp_path)
+        runtime._client = _RecordingClient(accepted=False)
+
+        assert await runtime.steer("session:demo:u1:s1", [{"type": "text", "text": "hi"}]) is False
+
+    asyncio.run(scenario())
+
+
+def test_steer_logs_request_failure(tmp_path):
+
+    async def scenario():
+        runtime = _runtime(tmp_path)
+        client = _RecordingClient(error=RuntimeError("transport closed"))
+        runtime._client = client
+
+        # The turn then continues without the steering; the caller must know.
+        assert await runtime.steer("session:demo:u1:s1", [{"type": "text", "text": "hi"}]) is False
+
+    asyncio.run(scenario())
+
+
+def test_steer_requires_initialized_runtime(tmp_path):
+
+    async def scenario():
+        with pytest.raises(RuntimeError, match="not initialized"):
+            await _runtime(tmp_path).steer("session:demo:u1:s1", [{"type": "text", "text": "hi"}])
 
     asyncio.run(scenario())

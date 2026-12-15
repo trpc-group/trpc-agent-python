@@ -9,6 +9,7 @@
  *   session/trpc-prompt   { sessionId, contentBlocks,
  *                           cwd?, meta, jsonl? }        -> { messageId }
  *   session/trpc-cancel   { sessionId }                 -> { accepted }
+ *   session/trpc-steer    { sessionId, contentBlocks }  -> { accepted }
  *   session/trpc-jsonl    { sessionId }                 -> { jsonl }
  *   shutdown                                          -> {}
  *
@@ -32,6 +33,12 @@
  * `turn/end` with an `aborted` reason, and reports `agent/status: idle`, so
  * the cancelled turn still ends with the usual idle notification and can be
  * fetched through `session/trpc-jsonl` like any other turn.
+ *
+ * `session/trpc-steer` queues one user message into the running turn through
+ * `agent.steer()`. DSH claims it at the start of the next step and appends it
+ * as a `user/message` event, so the next model request sees it. If the step in
+ * flight would have ended the turn, DSH opens one more step for the queued
+ * message.
  *
  * @module trpc-jsonrpc-server
  */
@@ -333,6 +340,30 @@ class TrpcJsonRpcServer {
     return { accepted: true }
   }
 
+  async steer(params = {}) {
+    const sessionId = params.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
+      throw new TypeError('session/trpc-steer requires a non-empty sessionId')
+    }
+    if (!Array.isArray(params.contentBlocks)) {
+      throw new TypeError('session/trpc-steer requires contentBlocks')
+    }
+    const run = this.runs.get(sessionId)
+    if (run === undefined || !run.started) {
+      // The turn already settled (or has not started yet): nothing to steer.
+      return { accepted: false }
+    }
+    const content = await RunSession._durablePromptContent(this.ctx, params.contentBlocks)
+    if (this.runs.get(sessionId) !== run || run.disposed) {
+      // The turn settled while the steering payload was being prepared.
+      return { accepted: false }
+    }
+    // `agent.steer()` splices the message into the next-step inbox and
+    // returns synchronously; DSH claims it when the next step starts.
+    run.agent.steer(createUserMessage({ content, source: { kind: 'user' } }))
+    return { accepted: true }
+  }
+
   finish(sessionId) {
     const run = this.runs.get(sessionId)
     if (run === undefined || !run.started) {
@@ -375,6 +406,7 @@ class TrpcJsonRpcServer {
       case 'initialize': return this.initialize(params)
       case 'session/trpc-prompt': return this.prompt(params)
       case 'session/trpc-cancel': return this.cancel(params)
+      case 'session/trpc-steer': return this.steer(params)
       case 'session/trpc-jsonl': return this.getJsonl(params)
       case 'shutdown': return this.shutdown()
       default: throw new Error(`unknown tRPC DSH runtime method: ${method}`)

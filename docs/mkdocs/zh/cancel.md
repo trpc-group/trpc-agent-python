@@ -11,7 +11,7 @@ trpc-agent 为此提供了 Cancel 机制。Agent 在几个检查点检查有没�
 | Single Agent | `LlmAgent` | ✅ | ✅ | 在 LLM 流式输出、工具执行等位置设置检查点 |
 | Single Agent | `LangGraphAgent` | ✅ | ✅ | Steering 由业务自定义节点消费 |
 | Single Agent | `ClaudeAgent` | ✅ | ✅ | 在 Claude SDK 流式输出中设置检查点 |
-| Single Agent | `DSHAgent` | ✅ | — | 取消信号转成 `session/trpc-cancel`，由 DSH 中断当前 turn |
+| Single Agent | `DSHAgent` | ✅ | ✅ | 取消转成 `session/trpc-cancel`，由 DSH 中断当前 turn；steering 转成 `session/trpc-steer`，由 DSH 在下一个 step 带上 |
 | Single Agent | `TrpcRemoteA2aAgent` | ✅ | — | Steering 由远端 A2A 服务决定 |
 | Multi Agent | `ChainAgent` | ✅ | ❌ | 多 Agent 顺序执行，插话目标不唯一 |
 | Multi Agent | `ParallelAgent` | ✅ | ❌ | 多个 Agent 并发执行，插话目标不确定 |
@@ -638,6 +638,8 @@ DSHAgent 把 tRPC 的取消信号转成 DSH 的 turn 中断：每收到一个 fr
 
 取消要等下一个 frame 才送达：工具执行期间没有 frame，工具跑完后本轮才被中断。`task.cancel()`、客户端断连（`CancelledError` / `GeneratorExit`）不在支持范围。
 
+Steering 同样按 frame 检查：队列里有消息就发 `session/trpc-steer`，DSH 在下一个 step 开头把它取出来，append 成 `user/message`，随后的模型请求就能看到；tRPC 侧同时落一条不可见 steering Event。插话不会打断正在进行的 step。哪一步生效取决于它到达 DSH 的时机：工具调用事件之后、工具返回之前发出去，DSH 在下一个 step 开头取走它，工具结果和插话进同一个模型请求；工具返回之后才发出去，DSH 那时已经开了新 step，插话要再等一个 step。turn 结束（idle）之后到达的插话会被丢弃。cancel 和 steering 同时到达时 cancel 优先。
+
 **使用示例：**
 
 ```python
@@ -649,10 +651,26 @@ async def run_with_cancel():
     await asyncio.sleep(1)
     await runner.cancel_run_async(user_id, session_id, timeout=30)
     await task
+
+# 运行并支持 Steering
+async def run_with_steering():
+    task = asyncio.create_task(run_agent())
+    await asyncio.sleep(1)
+    status = await runner.send_steering(
+        user_id=user_id,
+        session_id=session_id,
+        content=Content(role="user", parts=[Part(text="顺便查一下北京")]),
+    )
+    if status.ok:
+        print("steering queued")
+    else:
+        print(f"steering rejected: {status.error_msg}")
+    await task
 ```
 
 **完整示例：**
 - Cancel：[examples/dsh_agent_with_cancel](../../../examples/dsh_agent_with_cancel/README.md)
+- Steering：[examples/dsh_agent_with_steering](../../../examples/dsh_agent_with_steering/README.md)
 
 ### TeamAgent
 

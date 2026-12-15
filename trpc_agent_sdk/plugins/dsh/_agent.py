@@ -21,6 +21,7 @@ from pydantic import Field
 from pydantic import PrivateAttr
 
 from trpc_agent_sdk.agents import BaseAgent
+from trpc_agent_sdk.cancel import mark_steering_content
 from trpc_agent_sdk.context import InvocationContext
 from trpc_agent_sdk.events import Event
 from trpc_agent_sdk.exceptions import RunCancelledException
@@ -37,6 +38,7 @@ from ._protocol import DSHRunInput
 from ._protocol import DeltaFrame
 from ._protocol import EventFrame
 from ._protocol import Frame
+from ._protocol import StatusFrame
 from ._protocol import TRPC_DSH_SESSION_KEY
 from ._runtime import DSHRuntime
 
@@ -180,6 +182,20 @@ class DSHAgent(BaseAgent):
                     accepted = await runtime.cancel(run_input.session_id)
                     if accepted is True:
                         cancelled = True
+                if cancel_sent:
+                    # Cancel wins: steering queued for this run is dropped.
+                    continue
+                if isinstance(frame, StatusFrame) and frame.status == "idle":
+                    # The turn has ended; DSH has no run left to steer.
+                    continue
+                # Steering checkpoint, same cadence: the first frame that
+                # arrives after a steering message carries it to DSH, which
+                # claims it at the start of the next step.
+                steering = await ctx.consume_steering()
+                if steering is not None:
+                    steering_event = await self._steer(ctx, runtime, run_input.session_id, steering)
+                    if steering_event is not None:
+                        yield steering_event
         except Exception:
             # Turn errors and cancellation both persist the snapshot before
             # the exception escapes. A cancelled turn is fully recorded on the
@@ -194,6 +210,48 @@ class DSHAgent(BaseAgent):
             yield state_event
         if cancelled:
             raise RunCancelledException(f"DSH run for session {run_input.session_id} was cancelled")
+
+    async def _steer(
+        self,
+        ctx: InvocationContext,
+        runtime: DSHRuntime,
+        session_id: str,
+        content: Content,
+    ) -> Event | None:
+        """Send one steering message to DSH and return its hidden tRPC event.
+
+        DSH receives the content with the framework's steering markers, so the
+        model can tell it was appended while the turn was running. Returns
+        ``None`` when DSH did not accept the message, so the tRPC session does
+        not record steering the model never saw.
+        """
+
+        try:
+            content_blocks = self._default_content_blocks(content)
+            if not content_blocks:
+                logger.warning("Dropping DSH steering for session %s: no convertible parts", session_id)
+                return None
+            marked = mark_steering_content(content)
+            marker_blocks = self._default_content_blocks(mark_steering_content(Content(role="user")))
+            blocks = [marker_blocks[0], *content_blocks, marker_blocks[1]]
+            if not await runtime.steer(session_id, blocks):
+                logger.warning("DSH steering for session %s was not delivered", session_id)
+                return None
+        except Exception as ex:
+            logger.warning(
+                "Dropping DSH steering for session %s: %s",
+                session_id,
+                ex,
+                exc_info=True,
+            )
+            return None
+        return Event(
+            invocation_id=ctx.invocation_id,
+            author="user",
+            branch=ctx.branch,
+            content=marked,
+            visible=False,
+        )
 
     async def _final_state_event(
         self,
