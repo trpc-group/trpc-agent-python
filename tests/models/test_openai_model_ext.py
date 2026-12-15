@@ -26,6 +26,7 @@ from trpc_agent_sdk.types import (
     FunctionDeclaration,
     FunctionResponse,
     GenerateContentConfig,
+    HttpOptions,
     Part,
     Schema,
     ThinkingConfig,
@@ -47,6 +48,21 @@ def _request(contents, config=None, tools_dict=None, streaming_tool_names=None):
     if streaming_tool_names is not None:
         r.streaming_tool_names = streaming_tool_names
     return r
+
+
+def _weather_tool():
+    """Minimal native tool declaration for reasoning replay tests."""
+    return Tool(function_declarations=[FunctionDeclaration(name="get_weather", description="Get weather")])
+
+
+def _reasoning_history():
+    """Two assistant turns: one that reasoned, one that answered without reasoning."""
+    thought_part = Part.from_text(text="internal reasoning")
+    thought_part.thought = True
+    return [
+        Content(parts=[thought_part, Part.from_text(text="visible answer")], role="model"),
+        Content(parts=[Part.from_text(text="plain answer")], role="model"),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1140,8 +1156,8 @@ class TestFormatMessages:
         user_msgs = [m for m in msgs if m.get("role") == "user"]
         assert any("hello world" in str(m.get("content", "")) for m in user_msgs)
 
-    def test_default_adapter_strips_reasoning_content(self):
-        """Thought parts are omitted unless the provider requires replay."""
+    def test_default_adapter_replays_reasoning_content(self):
+        """Thought parts are carried back on assistant history by default."""
         model = _model()
         thought_part = Part.from_text(text="internal reasoning")
         thought_part.thought = True
@@ -1152,11 +1168,389 @@ class TestFormatMessages:
 
         msgs = model._format_messages(_request([content], config=GenerateContentConfig()))
 
+        assert msgs == [{
+            "role": "assistant",
+            "content": "visible answer",
+            "reasoning_content": "internal reasoning",
+        }]
+
+    def test_default_adapter_replays_reasoning_content_with_tools(self):
+        """Tool-calling requests carry the reasoning back on assistant history."""
+        model = _model()
+        thought_part = Part.from_text(text="internal reasoning")
+        thought_part.thought = True
+        content = Content(
+            parts=[thought_part, Part.from_text(text="visible answer")],
+            role="model",
+        )
+
+        msgs = model._format_messages(_request([content], config=GenerateContentConfig(tools=[_weather_tool()])))
+
+        assert msgs == [{
+            "role": "assistant",
+            "content": "visible answer",
+            "reasoning_content": "internal reasoning",
+        }]
+
+    def test_deepseek_replays_reasoning_content_with_tools(self):
+        """DeepSeek thinking mode requires the reasoning back once tools are used."""
+        model = _model(model_name="deepseek-v4-flash")
+        thought_part = Part.from_text(text="internal reasoning")
+        thought_part.thought = True
+        function_call_part = Part.from_function_call(name="get_weather", args={"city": "Beijing"})
+        function_call_part.function_call.id = "call_weather"
+        content = Content(parts=[thought_part, function_call_part], role="model")
+
+        msgs = model._format_messages(_request([content], config=GenerateContentConfig(tools=[_weather_tool()])))
+
+        assert msgs[0]["reasoning_content"] == "internal reasoning"
+        assert msgs[0]["tool_calls"][0]["function"]["name"] == "get_weather"
+
+    def test_assistant_without_thought_parts_gets_empty_reasoning_content(self):
+        """Explicitly enabled thinking pads the turns that answered without reasoning."""
+        model = _model(model_name="deepseek-v4-flash")
+        config = GenerateContentConfig(
+            tools=[_weather_tool()],
+            thinking_config=ThinkingConfig(include_thoughts=True, thinking_budget=-1),
+        )
+
+        msgs = model._format_messages(_request(_reasoning_history(), config=config))
+
+        assert msgs == [
+            {
+                "role": "assistant",
+                "content": "visible answer",
+                "reasoning_content": "internal reasoning"
+            },
+            {
+                "role": "assistant",
+                "content": "plain answer",
+                "reasoning_content": ""
+            },
+        ]
+
+    def test_unconfigured_request_does_not_backfill_reasoning_content(self):
+        """Nothing configured leaves the provider default alone, so no empty field."""
+        model = _model(model_name="deepseek-v4-flash")
+
+        msgs = model._format_messages(
+            _request(_reasoning_history(), config=GenerateContentConfig(tools=[_weather_tool()])))
+
+        assert msgs == [
+            {
+                "role": "assistant",
+                "content": "visible answer",
+                "reasoning_content": "internal reasoning"
+            },
+            {
+                "role": "assistant",
+                "content": "plain answer"
+            },
+        ]
+
+    def test_disabled_thinking_config_drops_reasoning_content(self):
+        """include_thoughts=False strips the real reasoning as well."""
+        model = _model(model_name="deepseek-v4-flash")
+        config = GenerateContentConfig(thinking_config=ThinkingConfig(include_thoughts=False))
+
+        msgs = model._format_messages(_request(_reasoning_history(), config=config))
+
+        assert msgs == [
+            {
+                "role": "assistant",
+                "content": "visible answer"
+            },
+            {
+                "role": "assistant",
+                "content": "plain answer"
+            },
+        ]
+
+    def test_zero_thinking_budget_drops_reasoning_content(self):
+        """thinking_budget=0 is the other way to turn thinking off."""
+        model = _model(model_name="deepseek-v4-flash")
+        config = GenerateContentConfig(thinking_config=ThinkingConfig(include_thoughts=True, thinking_budget=0))
+
+        msgs = model._format_messages(_request(_reasoning_history(), config=config))
+
+        assert msgs == [
+            {
+                "role": "assistant",
+                "content": "visible answer"
+            },
+            {
+                "role": "assistant",
+                "content": "plain answer"
+            },
+        ]
+
+    def test_extra_body_enabled_thinking_backfills_reasoning_content(self):
+        """A caller-supplied thinking.type=enabled is enough to backfill."""
+        model = _model(model_name="deepseek-v4-flash")
+        config = GenerateContentConfig(http_options=HttpOptions(extra_body={"thinking": {"type": "enabled"}}))
+
+        msgs = model._format_messages(_request(_reasoning_history(), config=config))
+
+        assert msgs[0]["reasoning_content"] == "internal reasoning"
+        assert msgs[1] == {"role": "assistant", "content": "plain answer", "reasoning_content": ""}
+
+    def test_extra_body_disabled_thinking_drops_reasoning_content(self):
+        """A caller-supplied thinking.type=disabled strips the real reasoning too."""
+        model = _model(model_name="deepseek-v4-flash")
+        config = GenerateContentConfig(http_options=HttpOptions(extra_body={"thinking": {"type": "disabled"}}))
+
+        msgs = model._format_messages(_request(_reasoning_history(), config=config))
+
+        assert msgs == [
+            {
+                "role": "assistant",
+                "content": "visible answer"
+            },
+            {
+                "role": "assistant",
+                "content": "plain answer"
+            },
+        ]
+
+    def test_chat_template_kwargs_thinking_backfills_reasoning_content(self):
+        """The gateway spelling chat_template_kwargs.thinking=true is explicit too."""
+        model = _model(model_name="deepseek-v4-flash")
+        config = GenerateContentConfig(http_options=HttpOptions(extra_body={"chat_template_kwargs": {
+            "thinking": True
+        }}))
+
+        msgs = model._format_messages(_request(_reasoning_history(), config=config))
+
+        assert msgs[0]["reasoning_content"] == "internal reasoning"
+        assert msgs[1] == {"role": "assistant", "content": "plain answer", "reasoning_content": ""}
+
+    def test_chat_template_kwargs_disabled_thinking_drops_reasoning_content(self):
+        """The gateway spelling chat_template_kwargs.thinking=false strips everything."""
+        model = _model(model_name="deepseek-v4-flash")
+        config = GenerateContentConfig(http_options=HttpOptions(
+            extra_body={"chat_template_kwargs": {
+                "thinking": False
+            }}))
+
+        msgs = model._format_messages(_request(_reasoning_history(), config=config))
+
+        assert msgs == [
+            {
+                "role": "assistant",
+                "content": "visible answer"
+            },
+            {
+                "role": "assistant",
+                "content": "plain answer"
+            },
+        ]
+
+    def test_chat_template_kwargs_enable_thinking_backfills_reasoning_content(self):
+        """The vLLM/SGLang spelling chat_template_kwargs.enable_thinking=true."""
+        model = _model(model_name="deepseek-v4-flash")
+        config = GenerateContentConfig(http_options=HttpOptions(
+            extra_body={"chat_template_kwargs": {
+                "enable_thinking": True
+            }}))
+
+        msgs = model._format_messages(_request(_reasoning_history(), config=config))
+
+        assert msgs[0]["reasoning_content"] == "internal reasoning"
+        assert msgs[1] == {"role": "assistant", "content": "plain answer", "reasoning_content": ""}
+
+    def test_chat_template_kwargs_enable_thinking_false_drops_reasoning_content(self):
+        """The vLLM/SGLang spelling chat_template_kwargs.enable_thinking=false."""
+        model = _model(model_name="deepseek-v4-flash")
+        config = GenerateContentConfig(http_options=HttpOptions(
+            extra_body={"chat_template_kwargs": {
+                "enable_thinking": False
+            }}))
+
+        msgs = model._format_messages(_request(_reasoning_history(), config=config))
+
+        assert msgs == [
+            {
+                "role": "assistant",
+                "content": "visible answer"
+            },
+            {
+                "role": "assistant",
+                "content": "plain answer"
+            },
+        ]
+
+    def test_top_level_enable_thinking_backfills_reasoning_content(self):
+        """The DashScope spelling puts enable_thinking at the top of extra_body."""
+        model = _model(model_name="deepseek-v4-flash")
+        config = GenerateContentConfig(http_options=HttpOptions(extra_body={"enable_thinking": True}))
+
+        msgs = model._format_messages(_request(_reasoning_history(), config=config))
+
+        assert msgs[0]["reasoning_content"] == "internal reasoning"
+        assert msgs[1] == {"role": "assistant", "content": "plain answer", "reasoning_content": ""}
+
+    def test_top_level_enable_thinking_false_drops_reasoning_content(self):
+        """The DashScope spelling with enable_thinking=false strips everything."""
+        model = _model(model_name="deepseek-v4-flash")
+        config = GenerateContentConfig(http_options=HttpOptions(extra_body={"enable_thinking": False}))
+
+        msgs = model._format_messages(_request(_reasoning_history(), config=config))
+
+        assert msgs == [
+            {
+                "role": "assistant",
+                "content": "visible answer"
+            },
+            {
+                "role": "assistant",
+                "content": "plain answer"
+            },
+        ]
+
+    def test_conflicting_thinking_spellings_resolve_to_off(self):
+        """One spelling saying off wins over another saying on."""
+        model = _model(model_name="deepseek-v4-flash")
+        config = GenerateContentConfig(http_options=HttpOptions(
+            extra_body={
+                "thinking": {
+                    "type": "enabled"
+                },
+                "chat_template_kwargs": {
+                    "enable_thinking": False
+                },
+            }))
+
+        msgs = model._format_messages(_request(_reasoning_history(), config=config))
+
+        assert msgs == [
+            {
+                "role": "assistant",
+                "content": "visible answer"
+            },
+            {
+                "role": "assistant",
+                "content": "plain answer"
+            },
+        ]
+
+    def test_thinking_config_wins_over_extra_body(self):
+        """The adapter derives extra_body.thinking from thinking_config, so it decides."""
+        model = _model(model_name="deepseek-v4-flash")
+        config = GenerateContentConfig(
+            thinking_config=ThinkingConfig(include_thoughts=True, thinking_budget=-1),
+            http_options=HttpOptions(extra_body={"thinking": {
+                "type": "disabled"
+            }}),
+        )
+
+        msgs = model._format_messages(_request(_reasoning_history(), config=config))
+
+        assert msgs[0]["reasoning_content"] == "internal reasoning"
+        assert msgs[1] == {"role": "assistant", "content": "plain answer", "reasoning_content": ""}
+
+    def test_pure_reasoning_turn_is_emitted(self):
+        """A turn with only thought parts still produces a message to replay."""
+        model = _model()
+        thought_part = Part.from_text(text="internal reasoning")
+        thought_part.thought = True
+        content = Content(parts=[thought_part], role="model")
+
+        msgs = model._format_messages(_request([content], config=GenerateContentConfig()))
+
+        assert msgs == [{"role": "assistant", "content": "", "reasoning_content": "internal reasoning"}]
+
+    def test_pure_reasoning_turn_is_dropped_when_thinking_is_off(self):
+        """With thinking off the reasoning is gone, so nothing is left to emit."""
+        model = _model(model_name="deepseek-v4-flash")
+        thought_part = Part.from_text(text="internal reasoning")
+        thought_part.thought = True
+        content = Content(parts=[thought_part], role="model")
+        config = GenerateContentConfig(thinking_config=ThinkingConfig(include_thoughts=False))
+
+        msgs = model._format_messages(_request([content], config=config))
+
+        assert msgs == []
+
+    def test_user_role_thought_part_is_not_replayed(self):
+        """Thought parts never come from the caller, so user turns carry no reasoning."""
+        model = _model(model_name="deepseek-v4-flash")
+        thought_part = Part.from_text(text="user side reasoning")
+        thought_part.thought = True
+        content = Content(parts=[thought_part, Part.from_text(text="hi")], role="user")
+
+        msgs = model._format_messages(_request([content], config=GenerateContentConfig()))
+
+        assert msgs == [{"role": "user", "content": "hi"}]
+
+    def test_user_role_thought_part_is_not_backfilled_when_thinking_is_on(self):
+        """An explicitly enabled request still leaves user turns without reasoning."""
+        model = _model(model_name="deepseek-v4-flash")
+        thought_part = Part.from_text(text="user side reasoning")
+        thought_part.thought = True
+        content = Content(parts=[thought_part, Part.from_text(text="hi")], role="user")
+        config = GenerateContentConfig(thinking_config=ThinkingConfig(include_thoughts=True, thinking_budget=-1))
+
+        msgs = model._format_messages(_request([content], config=config))
+
+        assert msgs == [{"role": "user", "content": "hi"}]
+
+    def test_tool_prompt_mode_replays_reasoning_content(self):
+        """ToolPrompt mode replays reasoning through the adapter default as well."""
+        model = _model(add_tools_to_prompt=True)
+        thought_part = Part.from_text(text="internal reasoning")
+        thought_part.thought = True
+        content = Content(
+            parts=[thought_part, Part.from_text(text="visible answer")],
+            role="model",
+        )
+
+        msgs = model._format_messages(_request([content], config=GenerateContentConfig(tools=[_weather_tool()])))
+
+        assistant_message = next(message for message in msgs if message["role"] == "assistant")
+        assert assistant_message == {
+            "role": "assistant",
+            "content": "visible answer",
+            "reasoning_content": "internal reasoning",
+        }
+
+    def test_responses_api_does_not_replay_reasoning_content(self):
+        """The Responses API replays reasoning items, not reasoning_content."""
+        model = _model(use_responses_api=True)
+        thought_part = Part.from_text(text="internal reasoning")
+        thought_part.thought = True
+        content = Content(
+            parts=[thought_part, Part.from_text(text="visible answer")],
+            role="model",
+        )
+
+        msgs = model._format_messages(_request([content], config=GenerateContentConfig(tools=[_weather_tool()])))
+
         assert msgs == [{"role": "assistant", "content": "visible answer"}]
 
-    def test_hy3_alias_does_not_use_hy3_adapter(self):
-        """Only the exact hy3 model name enables Hunyuan reasoning replay."""
-        model = _model(model_name="hy3-external")
+    def test_responses_api_does_not_backfill_when_thinking_is_on(self):
+        """Explicitly enabled thinking does not add reasoning_content to Responses requests."""
+        model = _model(use_responses_api=True)
+        config = GenerateContentConfig(
+            tools=[_weather_tool()],
+            thinking_config=ThinkingConfig(include_thoughts=True, thinking_budget=-1),
+        )
+
+        msgs = model._format_messages(_request(_reasoning_history(), config=config))
+
+        assert msgs == [
+            {
+                "role": "assistant",
+                "content": "visible answer"
+            },
+            {
+                "role": "assistant",
+                "content": "plain answer"
+            },
+        ]
+
+    def test_hy3_preview_replays_reasoning_content_without_tools_array(self):
+        """hy3-preview uses ToolPrompt and still replays within the user turn."""
+        model = _model(model_name="hy3-preview", add_tools_to_prompt=True)
         thought_part = Part.from_text(text="internal reasoning")
         thought_part.thought = True
         content = Content(
@@ -1166,7 +1560,24 @@ class TestFormatMessages:
 
         msgs = model._format_messages(_request([content], config=GenerateContentConfig()))
 
-        assert msgs == [{"role": "assistant", "content": "visible answer"}]
+        assert msgs == [{
+            "role": "assistant",
+            "content": "visible answer",
+            "reasoning_content": "internal reasoning",
+        }]
+
+    def test_hy3_alias_does_not_use_hy3_adapter(self):
+        """Only the exact hy3 model name disables thought_signature on tool calls."""
+        function_call_part = Part.from_function_call(name="get_weather", args={"city": "Beijing"})
+        function_call_part.function_call.id = "call_weather"
+        content = Content(parts=[function_call_part], role="model")
+        request = _request([content], config=GenerateContentConfig())
+
+        hy3_message = _model(model_name="hy3")._format_messages(request)[0]
+        alias_message = _model(model_name="hy3-external")._format_messages(request)[0]
+
+        assert "thought_signature" not in hy3_message["tool_calls"][0]
+        assert "thought_signature" in alias_message["tool_calls"][0]
 
     def test_hy3_preserves_reasoning_content_with_tool_call(self):
         """hy3 replays reasoning_content alongside its native tool call."""
@@ -1741,6 +2152,69 @@ class TestGenerateAsyncEdgeCases:
         partial_responses = [r for r in responses if r.partial]
         thought_partials = [r for r in partial_responses if r.content and r.content.parts[0].thought]
         assert len(thought_partials) >= 1
+
+    @pytest.mark.asyncio
+    async def test_streamed_reasoning_and_tool_call_are_replayed_next_turn(self):
+        """The streamed turn keeps its thought part and replays it on the next request."""
+        model = _model(model_name="deepseek-v4-flash")
+        request = _request([Content(parts=[Part.from_text(text="杭州天气?")], role="user")])
+
+        reasoning_chunk = Mock()
+        reasoning_chunk.model_dump.return_value = {
+            "id": "resp_1",
+            "choices": [{
+                "delta": {
+                    "reasoning_content": "I should call get_weather."
+                },
+                "finish_reason": None
+            }],
+            "usage": None,
+        }
+        tool_call_chunk = Mock()
+        tool_call_chunk.model_dump.return_value = {
+            "id":
+            "resp_1",
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_weather",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": '{"city": "Hangzhou"}'
+                        },
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage":
+            None,
+        }
+
+        async def mock_stream():
+            yield reasoning_chunk
+            yield tool_call_chunk
+
+        with patch.object(model, "_create_async_client") as mock_factory:
+            mock_client = AsyncMock()
+            mock_client.chat.completions.create = AsyncMock(return_value=mock_stream())
+            mock_client.close = AsyncMock()
+            mock_factory.return_value = mock_client
+
+            responses = [r async for r in model.generate_async(request, stream=True)]
+
+        final_content = responses[-1].content
+        thought_parts = [part for part in final_content.parts if part.thought]
+        assert [part.text for part in thought_parts] == ["I should call get_weather."]
+
+        next_request = _request(
+            [Content(parts=[Part.from_text(text="杭州天气?")], role="user"), final_content],
+            config=GenerateContentConfig(tools=[_weather_tool()]),
+        )
+        assistant_message = next(m for m in model._format_messages(next_request) if m["role"] == "assistant")
+        assert assistant_message["reasoning_content"] == "I should call get_weather."
+        assert assistant_message["tool_calls"][0]["function"]["name"] == "get_weather"
 
     @pytest.mark.asyncio
     async def test_streaming_reports_finish_reason(self):
