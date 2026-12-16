@@ -100,7 +100,12 @@ class DSHRunInput:
     # default model (configured default or profile ``agent-default-model``)
     # for this turn; it does not keep the previous session selection. When
     # ``DSHConfig.model`` is not configured, the framework does not validate
-    # this value and forwards it to DSH as-is.
+    # this value and forwards it to DSH as-is; a per-turn ``api_key`` still
+    # requires ``DSHConfig.model`` because the server needs the provider
+    # protocol map. ``DSHRunModel.api_key`` is sent as ``apiKey`` for this
+    # request only: the JavaScript server moves it into a private per-session
+    # map and strips it before model selection, so it never reaches the DSH
+    # session state, metadata, or logs.
     model: DSHRunModel | None = None
 
     def to_params(self) -> dict[str, object]:

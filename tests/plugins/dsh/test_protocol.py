@@ -53,6 +53,22 @@ def test_run_input_maps_selected_model_to_prompt_params():
     }
 
 
+def test_run_input_maps_per_turn_api_key_to_prompt_params():
+    run_input = DSHRunInput(
+        session_id="s1",
+        content_blocks=[{
+            "type": "text",
+            "text": "hi"
+        }],
+        model=DSHRunModel(provider="team-gateway", model="pro", api_key="secret"),
+    )
+    assert run_input.to_params()["model"] == {
+        "provider": "team-gateway",
+        "model": "pro",
+        "apiKey": "secret",
+    }
+
+
 def test_run_input_omits_missing_cwd():
     run_input = DSHRunInput(
         session_id="s1",

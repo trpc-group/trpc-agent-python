@@ -99,19 +99,7 @@ Runner 是直接透传 agent 事件的：消费方循环体跑完之后才向 ag
 ## 环境要求
 
 - Python3.10+，推荐 Python3.12
-- 项目根目录的 `venv` 已安装项目依赖和 DSH SDK：
-
-```bash
-python3 -c "from deepseek_harness import HarnessClient"
-```
-
-如果缺少 DSH SDK：
-
-```bash
-pip install "deepseek-harness-sdk>=0.2.1rc2"
-```
-
-或者直接安装 dsh extra：
+- 项目根目录的 `venv` 已安装项目依赖和 DSH SDK，如下所示：
 
 ```bash
 pip install -e ".[dsh]"

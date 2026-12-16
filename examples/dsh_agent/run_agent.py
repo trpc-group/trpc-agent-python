@@ -100,13 +100,21 @@ async def run_dsh_agent() -> None:
     from agent.agent import root_agent
 
     await root_agent.init()
+    session_service = InMemorySessionService()
     try:
-        session_service = InMemorySessionService()
-        runner = Runner(app_name=APP_NAME, agent=root_agent, session_service=session_service)
-
         for user_id, file_content in USERS:
-            await _run_user(runner, session_service, user_id, file_content)
+            runner = Runner(
+                app_name=APP_NAME,
+                agent=root_agent,
+                session_service=session_service,
+                close_session_service_on_close=False,
+            )
+            try:
+                await _run_user(runner, session_service, user_id, file_content)
+            finally:
+                await runner.close()
     finally:
+        await session_service.close()
         await root_agent.destroy()
 
 
