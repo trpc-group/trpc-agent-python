@@ -95,7 +95,10 @@ class DSHModelProvider:
     """Optional deployment-level credential for this provider route.
 
     The runtime exports it through a per-provider environment variable and
-    references that variable as ``apiKeyEnv``. Kept out of ``repr``.
+    references that variable as ``apiKeyEnv``. When omitted, the runtime
+    exports the non-secret placeholder ``unused``. A per-turn
+    :attr:`DSHRunModel.api_key` overrides this value through the request header
+    contributed by ``trpc-jsonrpc-server``. Kept out of ``repr``.
     """
 
     headers: dict[str, str] = field(default_factory=dict)
@@ -127,11 +130,18 @@ class DSHModelProvider:
 
 @dataclass
 class DSHRunModel:
-    """One concrete provider/model selection passed to DSH."""
+    """One concrete provider/model selection passed to DSH.
+
+    ``api_key`` optionally supplies a per-turn credential that overrides the
+    provider route's static ``api_key`` or ``headers`` for this invocation.
+    The JavaScript server turns it into the protocol-specific auth header and
+    never writes it to the DSH session. Kept out of ``repr``.
+    """
 
     provider: str
     model: str
     reasoning_effort: str | None = None
+    api_key: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not self.provider.strip():
@@ -140,6 +150,8 @@ class DSHRunModel:
             raise ValueError("DSHRunModel.model must not be empty")
         if self.reasoning_effort is not None and not self.reasoning_effort.strip():
             raise ValueError("DSHRunModel.reasoning_effort must not be empty")
+        if self.api_key is not None and not self.api_key.strip():
+            raise ValueError("DSHRunModel.api_key must not be empty")
 
     def to_spec(self) -> dict[str, Any]:
         """Return the model selection payload sent to DSH."""
@@ -150,6 +162,8 @@ class DSHRunModel:
         }
         if self.reasoning_effort is not None:
             spec["reasoningEffort"] = self.reasoning_effort
+        if self.api_key is not None:
+            spec["apiKey"] = self.api_key
         return spec
 
 
@@ -210,7 +224,9 @@ class DSHConfig:
     A single :class:`DSHModelProvider` or a non-empty list of them. ``None``
     lets the DSH profile own the provider routes and default model, and
     generates no ``llm-pi-ai`` route. Per-run ``DSHRunInput.model`` values
-    are not validated against a configured catalog in that mode.
+    are not validated against a configured catalog in that mode, and per-turn
+    ``DSHRunModel.api_key`` overrides are unavailable because the server has
+    no provider protocol metadata.
 
     Configure the provider routes and model catalog before ``DSHAgent.init()``;
     changing them after startup is not supported because the generated DSH
@@ -230,9 +246,9 @@ class DSHConfig:
 
     The runtime starts from ``os.environ`` and applies this mapping. Provider
     ``api_key`` values are exported through generated, per-provider
-    environment variables. Other variables are passed through unchanged. Use
-    them for proxy settings and for credentials referenced by a user profile's
-    ``apiKeyEnv``.
+    environment variables; providers without ``api_key`` use ``unused``.
+    Other variables are passed through unchanged. Use them for proxy settings
+    and for credentials referenced by a user profile's ``apiKeyEnv``.
     """
 
     initialize_timeout_seconds: float = 30.0

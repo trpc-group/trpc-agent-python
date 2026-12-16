@@ -212,12 +212,19 @@ async def run_dsh_cancel_demo() -> None:
         session_service = InMemorySessionService()
         session_id = str(uuid.uuid4())
         await session_service.create_session(app_name=APP_NAME, user_id=USER_ID, session_id=session_id)
-        runner = Runner(app_name=APP_NAME, agent=root_agent, session_service=session_service)
 
         print(f"🆔 Session ID: {session_id[:8]}...")
-        await scenario_cancel_during_streaming(runner, session_service, session_id)
-        await scenario_cancel_during_tool(runner, session_service, session_id)
-        await scenario_follow_up(runner, session_service, session_id)
+        scenarios = (
+            scenario_cancel_during_streaming,
+            scenario_cancel_during_tool,
+            scenario_follow_up,
+        )
+        for scenario in scenarios:
+            runner = Runner(app_name=APP_NAME, agent=root_agent, session_service=session_service)
+            try:
+                await scenario(runner, session_service, session_id)
+            finally:
+                await runner.close()
     finally:
         await root_agent.destroy()
 

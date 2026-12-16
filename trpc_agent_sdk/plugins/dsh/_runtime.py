@@ -43,6 +43,14 @@ _COMMON_PLUGIN_NAMES = (
     "trpc-jsonrpc-server.mjs",
 )
 _SESSION_BACKEND_PLUGIN = "trpc-session-backend.mjs"
+# Every generated route references apiKeyEnv so a per-turn key can override it
+# through request headers. When DSHModelProvider.api_key is not set, export a
+# non-empty placeholder: DSH credential resolution rejects a missing or empty
+# apiKeyEnv value, and some protocols (for example pi-ai
+# google-generative-ai) require a non-empty apiKey option before request
+# headers are applied. A request without a per-turn DSHRunModel.api_key sends
+# this placeholder and fails provider authentication normally.
+_PLACEHOLDER_API_KEY = "unused"
 
 
 def _provider_api_key_env_name(provider: str, used: set[str]) -> str:
@@ -91,11 +99,9 @@ class DSHRuntime:
         used_env_names: set[str] = set()
         self._provider_key_envs: dict[str, str] = {}
         for provider in self._providers:
-            if provider.api_key is None:
-                continue
             env_name = _provider_api_key_env_name(provider.provider, used_env_names)
             self._provider_key_envs[provider.provider] = env_name
-            env[env_name] = provider.api_key
+            env[env_name] = provider.api_key if provider.api_key is not None else _PLACEHOLDER_API_KEY
         self.env = env
 
         self._client: DshClient | None = None
@@ -307,8 +313,7 @@ class DSHRuntime:
                 "models": [_route_model_entry(model) for model in provider.models],
             }
             headers = dict(provider.headers)
-            if provider.api_key is not None:
-                route["apiKeyEnv"] = self._provider_key_envs[provider.provider]
+            route["apiKeyEnv"] = self._provider_key_envs[provider.provider]
             if headers:
                 route["headers"] = headers
             routes[provider.provider] = route
@@ -335,10 +340,19 @@ class DSHRuntime:
         if not custom_persistent:
             patch.append({"id": "session-persistence-jsonl", "disabled": True})
             insert.append({"id": "trpc-session-backend", "name": uri(_SESSION_BACKEND_PLUGIN)})
-        insert.extend({
-            "id": name.removesuffix(".mjs"),
-            "name": uri(name),
-        } for name in _COMMON_PLUGIN_NAMES)
+        for plugin_name in _COMMON_PLUGIN_NAMES:
+            entry: dict[str, Any] = {
+                "id": plugin_name.removesuffix(".mjs"),
+                "name": uri(plugin_name),
+            }
+            if plugin_name == "trpc-jsonrpc-server.mjs":
+                entry["config"] = {
+                    "providerApis": {
+                        provider.provider: provider.api.value
+                        for provider in self._providers
+                    },
+                }
+            insert.append(entry)
         patch.append({"insert": insert})
         if model_conf is not None:
             patch.append(model_conf)

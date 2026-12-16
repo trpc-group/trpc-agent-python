@@ -176,4 +176,5 @@ done
 - 需要把 DSH 作为 Agent runtime，并复用 DSH 的 tools / skills / profile：适合使用本示例
 - 需要框架托管会话 JSONL、按用户隔离 workspace：适合使用本示例
 - 需要验证标准 `LlmAgent` 的工具调用与提示词注入：建议使用 `examples/llmagent`
+- 需要按用户或按请求自定义 API key（`DSHRunModel.api_key`）：见 `examples/dsh_agent_with_custom`
 - 需要运行时切换模型或自定义 provider：当前示例不覆盖，后续单独补充插件示例

@@ -1,0 +1,12 @@
+# Custom DSH profile for the DSHAgent custom model and API key example.
+#
+# DSHAgent generates the `llm-pi-ai` route from DSHConfig.model and supplies
+# provider protocol metadata to trpc-jsonrpc-server. Per-turn model and API
+# key are set in custom_dsh_input.
+#
+# `request-context-tool` is a local file plugin resolved relative to this file.
+# It demonstrates reading custom_dsh_input's `meta` through the
+# `trpcRequestContext` service from a DSH tool.
+- insert:
+    - id: request-context-tool
+      name: './plugins/request-context-tool.mjs'

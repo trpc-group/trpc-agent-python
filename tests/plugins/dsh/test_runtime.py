@@ -99,6 +99,7 @@ def test_build_model_conf_supports_multiple_providers(tmp_path):
             ],
         ))
     assert runtime.env["TRPC_DSH_TEAM_GATEWAY_API_KEY"] == "key"
+    assert runtime.env["TRPC_DSH_ANTHROPIC_PROXY_API_KEY"] == "unused"
     assert runtime._build_model_conf() == {
         "id": "llm-pi-ai",
         "config": {
@@ -120,6 +121,7 @@ def test_build_model_conf_supports_multiple_providers(tmp_path):
                 "anthropic-proxy": {
                     "api": "anthropic-messages",
                     "baseURL": "http://anthropic",
+                    "apiKeyEnv": "TRPC_DSH_ANTHROPIC_PROXY_API_KEY",
                     "models": [{
                         "id": "claude-sonnet-4"
                     }],
@@ -129,11 +131,79 @@ def test_build_model_conf_supports_multiple_providers(tmp_path):
     }
 
 
-def test_build_model_conf_without_static_key_keeps_only_user_headers(tmp_path):
+def test_build_model_conf_without_static_key_keeps_user_headers(tmp_path):
     runtime = DSHRuntime(_dsh_conf(tmp_path, headers={"authorization": "Bearer custom"}))
     route = runtime._build_model_conf()["config"]["providers"]["gateway"]
-    assert "apiKeyEnv" not in route
+    assert route["apiKeyEnv"] == "TRPC_DSH_GATEWAY_API_KEY"
+    assert runtime.env[route["apiKeyEnv"]] == "unused"
     assert route["headers"] == {"authorization": "Bearer custom"}
+
+
+@pytest.mark.parametrize("api", [
+    DSHProviderAPI.OPENAI_COMPLETIONS,
+    DSHProviderAPI.OPENAI_RESPONSES,
+    DSHProviderAPI.ANTHROPIC_MESSAGES,
+    DSHProviderAPI.GOOGLE_GENERATIVE_AI,
+])
+def test_build_model_conf_without_static_key_uses_placeholder(tmp_path, api):
+    runtime = DSHRuntime(_dsh_conf(tmp_path, api=api, base_url="http://gateway"))
+    route = runtime._build_model_conf()["config"]["providers"]["gateway"]
+    assert route["apiKeyEnv"] == "TRPC_DSH_GATEWAY_API_KEY"
+    assert runtime.env[route["apiKeyEnv"]] == "unused"
+
+
+def test_build_model_conf_placeholder_does_not_use_user_env(tmp_path):
+    runtime = DSHRuntime(
+        DSHConfig(
+            profile="test",
+            dsh_home=str(tmp_path),
+            env={"TRPC_DSH_GATEWAY_API_KEY": "user-key"},
+            model=_provider("gateway"),
+        ))
+    route = runtime._build_model_conf()["config"]["providers"]["gateway"]
+    assert route["apiKeyEnv"] == "TRPC_DSH_GATEWAY_API_KEY"
+    assert runtime.env[route["apiKeyEnv"]] == "unused"
+
+
+def test_build_model_conf_static_key_overrides_placeholder(tmp_path):
+    runtime = DSHRuntime(_dsh_conf(tmp_path, api_key="model-key"))
+    route = runtime._build_model_conf()["config"]["providers"]["gateway"]
+    assert runtime.env[route["apiKeyEnv"]] == "model-key"
+
+
+def test_framework_patch_passes_provider_apis_to_jsonrpc_server(tmp_path):
+    runtime = DSHRuntime(
+        DSHConfig(
+            profile="test",
+            dsh_home=str(tmp_path),
+            model=[
+                _provider(
+                    "openai-compatible",
+                    models=[DSHModel(id="test-model", default=True)],
+                ),
+                _provider(
+                    "anthropic-proxy",
+                    api=DSHProviderAPI.ANTHROPIC_MESSAGES,
+                ),
+                _provider(
+                    "google-proxy",
+                    api=DSHProviderAPI.GOOGLE_GENERATIVE_AI,
+                ),
+            ],
+        ))
+    patch = yaml.safe_load(runtime._framework_patch(tmp_path, None))
+    servers = [item for entry in patch for item in entry.get("insert", []) if item["id"] == "trpc-jsonrpc-server"]
+    assert servers == [{
+        "id": "trpc-jsonrpc-server",
+        "name": (tmp_path / "trpc-jsonrpc-server.mjs").resolve().as_uri(),
+        "config": {
+            "providerApis": {
+                "openai-compatible": "openai-completions",
+                "anthropic-proxy": "anthropic-messages",
+                "google-proxy": "google-generative-ai",
+            },
+        },
+    }]
 
 
 def test_build_model_conf_isolates_static_keys_per_provider(tmp_path):
