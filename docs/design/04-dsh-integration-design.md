@@ -787,7 +787,36 @@ DSHAgent._run_async_impl                     DSHRuntime            dsh server
 - 插话不改变本轮的收尾路径：正常跑完就落快照、正常返回，不抛异常。
 - `custom_persistent=True` 时流程相同，steering 一样进 DSH 的 `user/message`，只是结尾不取 JSONL。
 
-`_EventConverter` 和 `DSHAgent` 放在同一个 `_agent.py` 里，位置在 `DSHAgent` 之后。每轮 invocation 创建一个实例，持有 `invocation_id` / `author` / `branch` 和 `callId → tool name` 的映射：`tool/call` 先到，写入映射并产出 `FunctionCall` part；`tool/result` 后到，按 `callId` 查名字并产出 `FunctionResponse` part。映射不能挂到 `DSHAgent` 上——agent 跨 invocation 复用，并发 run 会互相污染。
+**Telemetry。**
+
+DSH 自己跑模型调用和工具，框架没法像 `LlmAgent` 那样在 `_llm_processor` / `_tools_processor` 里埋点，但它把每一步都作为 `session.event` 发了出来，`_EventConverter` 又会把关键的几种转成 tRPC Event。所以直接复用生态 Agent 的那套 reporter：`CustomTraceReporter` 负责 `call_llm` / `execute_tool` span，`CustomMetricsReporter` 负责 `gen_ai.*` 指标；每转出一条 Event 就喂给它们，不另写一套。
+
+```text
+invocation                                  ← Runner
+└── agent_run [dsh_agent]                   ← BaseAgent
+    ├── call_llm                            ← CustomTraceReporter
+    └── execute_tool get_weather_report     ← CustomTraceReporter
+
+DSHRuntime.run()                DSHAgent                 _EventConverter
+  │  frame                         │                          │
+  ├───────────────────────────────►│                          │
+  │                                ├── convert(frame) ───────►│──► Event（挂 usage）
+  │                                ├── trace_reporter.trace_event(ctx, event)
+  │                                ├── metrics_reporter.report_event(ctx, event)
+  │                                └── yield event
+```
+
+- `assistant/message` 的 `usage` 在 `_protocol.EventFrame.usage_metadata()` 里归一化成 `GenerateContentResponseUsageMetadata`（cache token 折回 prompt，和 `_anthropic_model._build_usage_metadata` 同一套），再挂到 Event 上。`CustomMetricsReporter` 直接读 Event 的 `usage_metadata` 出 token histogram，`BaseAgent` 也靠它汇总 `invoke_agent` 的 token。
+- 每个 `assistant/message` 都产一个带 usage 的 Event，纯 tool-call 的响应也一样（tool-call block 变成同一个 Event 里的 `FunctionCall` part），token 汇总不漏，形状和 `LlmAgent` 的一次模型响应一致。
+- `assistant/message.interrupted` 会挂到 Event 的 `interrupted` 字段。
+- 带 `FunctionCall` 的 Event 在 `CustomTraceReporter` 里走工具配对分支，不记 `call_llm` span——这和 `LlmAgent` 一致，`call_llm` span 只覆盖纯文本收尾的那次模型调用；指标不受影响，每次模型响应都记一条。
+- 工具执行失败（`tool/result.message.isError`）只在 `FunctionResponse.response` 里留 `is_error`，Event 本身没有 `error_code`，CustomReporter 不认这个字段，`execute_tool` 的 span/指标不会标 `error.type`。
+- 流式取消的 `assistant/message` 会被 `CustomTraceReporter` 当普通响应，`call_llm` span 不标 error；agent/invocation span 仍然会因为 `RunCancelledException` 标 error。
+- span 的 model 是 `dsh:{agent_name}`，时长接近 0，和 `ClaudeAgent` / `RemoteA2AAgent` 的 CustomReporter 行为一致；真实时长、TTFT、token 看指标。
+- `CustomTraceReporter._create_synthetic_llm_response` 补传 `usage_metadata`，`call_llm` span 的 `gen_ai.usage.*` 属性也能出来；这个改动对 Claude/A2A 同样生效。
+- 没配 OTel provider 时 tracer/meter 是 no-op，和别的 Agent 一样默认常开，不加用户开关。
+
+`_EventConverter` 和 `DSHAgent` 放在同一个 `_agent.py` 里，位置在 `DSHAgent` 之后。每轮 invocation 创建一个实例，持有 `invocation_id` / `author` / `branch` 和 `callId → tool name` 的映射。`assistant/message` 是模型的完整响应：text、reasoning、tool-call block 都转成同一个 Event 的 part，usage 也挂在这个 Event 上，形状对齐 `LlmAgent` 的终结 Event；tool-call block 顺便写入映射。`tool/call` 是执行侧的通知，不产 Event；`tool/result` 后到，按 `callId` 查名字并产出 `FunctionResponse` Event。映射不能挂到 `DSHAgent` 上——agent 跨 invocation 复用，并发 run 会互相污染。
 
 ```python
 class _EventConverter:
@@ -817,26 +846,45 @@ class _EventConverter:
                 partial=True,
             )
         if isinstance(frame, EventFrame):
-            return self._session_event(frame.event_type, frame.data)
+            return self._session_event(frame)
         return None
 
-    def _session_event(self, event_type: str, data: JsonObject) -> Event | None:
-        if event_type == "assistant/message":
-            return self._assistant_message_event(data)
-        if event_type == "tool/call":
-            part = self._tool_call_part(data)       # writes _call_names[callId]
-        elif event_type == "tool/result":
-            part = self._tool_result_part(data)     # reads _call_names[callId]
-        else:
-            return None
-        if part is None:
+    def _session_event(self, frame: EventFrame) -> Event | None:
+        if frame.event_type == "assistant/message":
+            return self._assistant_message_event(frame)
+        if frame.event_type == "tool/result":
+            part = self._tool_result_part(frame.data)  # reads _call_names[callId]
+            ...
+            return Event(
+                invocation_id=self._invocation_id,
+                author=self._author,
+                branch=self._branch,
+                content=Content(role="model", parts=[part]),
+                partial=False,
+            )
+        return None
+
+    def _assistant_message_event(self, frame: EventFrame) -> Event | None:
+        parts: list[Part] = []
+        for block in message["content"]:
+            if block["type"] == "text":
+                parts.append(Part(text=block["text"]))
+            elif block["type"] == "reasoning":
+                parts.append(Part(text=block["text"], thought=True))
+            elif block["type"] == "tool-call":
+                part = self._tool_call_part(block)      # writes _call_names[callId]
+                if part is not None:
+                    parts.append(part)
+        if not parts:
             return None
         return Event(
             invocation_id=self._invocation_id,
             author=self._author,
             branch=self._branch,
-            content=Content(role="model", parts=[part]),
+            content=Content(role="model", parts=parts),
             partial=False,
+            usage_metadata=frame.usage_metadata(),
+            interrupted=True if frame.data.get("interrupted") is True else None,
         )
 ```
 

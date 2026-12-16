@@ -14,6 +14,8 @@ from typing import Literal
 
 from deepseek_harness import JsonObject
 
+from trpc_agent_sdk.types import GenerateContentResponseUsageMetadata
+
 # Request handlers implemented by the dsh runtime plugins.
 INITIALIZE_HANDLER = "initialize"  # handshake: cwd + default model
 TRPC_PROMPT_HANDLER = "session/trpc-prompt"  # submit one turn
@@ -157,6 +159,42 @@ class EventFrame:
         if not isinstance(data, dict):
             return None
         return cls(event_type=event_type, data=data)
+
+    def usage_metadata(self) -> GenerateContentResponseUsageMetadata | None:
+        """Normalize the DSH ``usage`` payload of an ``assistant/message`` event.
+
+        DSH reports ``inputTokens`` without cache tokens and ``totalTokens``
+        including them: ``total = input + cacheRead + cacheWrite + output``.
+        Cache tokens are folded back into ``prompt_token_count`` so the value
+        is comparable with the Anthropic model's normalization.
+        """
+
+        usage = self.data.get("usage")
+        if not isinstance(usage, dict):
+            return None
+        input_tokens = _token_count(usage.get("inputTokens"))
+        output_tokens = _token_count(usage.get("outputTokens"))
+        cache_read = _token_count(usage.get("cacheReadTokens"))
+        cache_write = _token_count(usage.get("cacheWriteTokens"))
+        total_tokens = _token_count(usage.get("totalTokens"))
+        if not any((input_tokens, output_tokens, cache_read, cache_write, total_tokens)):
+            return None
+        prompt_tokens = input_tokens + cache_read + cache_write
+        return GenerateContentResponseUsageMetadata(
+            prompt_token_count=prompt_tokens,
+            candidates_token_count=output_tokens,
+            total_token_count=total_tokens or prompt_tokens + output_tokens,
+            cache_read_input_tokens=cache_read or None,
+            cache_creation_input_tokens=cache_write or None,
+        )
+
+
+def _token_count(value: Any) -> int:
+    """Return a non-negative token count; invalid or missing values become 0."""
+
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
 
 
 @dataclass(frozen=True)
