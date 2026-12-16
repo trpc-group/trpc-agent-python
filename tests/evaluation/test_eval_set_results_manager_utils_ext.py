@@ -211,6 +211,7 @@ class TestBuildEvalSetResultSummary:
         summary = build_eval_set_result_summary([r], expected_num_runs=3)
         assert summary.num_runs == 3
         assert len(summary.run_summaries) == 3
+        assert summary.run_status_counts == EvalStatusCounts(passed=1, not_evaluated=2)
 
     def test_error_message_affects_case_summary(self):
         """Test error_message sets has_run_error in case summary."""
@@ -224,6 +225,8 @@ class TestBuildEvalSetResultSummary:
         r1 = _make_case_result(eval_id="c1", run_id=1, status=EvalStatus.PASSED)
         r2 = _make_case_result(eval_id="c2", run_id=1, status=EvalStatus.FAILED)
         summary = build_eval_set_result_summary([r1, r2])
+        assert summary.run_summaries[0].case_status_counts == EvalStatusCounts(passed=1, failed=1)
+        assert summary.run_status_counts == EvalStatusCounts(failed=1)
         assert len(summary.eval_case_summaries) == 2
         ids = [s.eval_id for s in summary.eval_case_summaries]
         assert "c1" in ids
