@@ -41,6 +41,7 @@ from trpc_agent_sdk.models import LlmRequest
 from trpc_agent_sdk.models import LlmResponse
 from trpc_agent_sdk.tools import BaseTool
 from trpc_agent_sdk.types import GenerateContentConfig
+from trpc_agent_sdk.types import GenerateContentResponseUsageMetadata
 
 from ._trace import trace_call_llm
 from ._trace import trace_tool_call
@@ -146,11 +147,15 @@ class CustomTraceReporter:
         """
         finish_reason = event.finish_reason if event else None
         finish_reason_raw = event.finish_reason_raw if event else None
+        usage_metadata = getattr(event, "usage_metadata", None) if event else None
+        if not isinstance(usage_metadata, GenerateContentResponseUsageMetadata):
+            usage_metadata = None
         return LlmResponse(
             content=event.content if event else None,
             error_code=event.error_code if event else None,
             error_message=event.error_message if event else None,
             custom_metadata=event.custom_metadata if event else None,
+            usage_metadata=usage_metadata,
             # Guard against MagicMock events used in tests: only pass real
             # string-like values through to the pydantic model.
             finish_reason=finish_reason if isinstance(finish_reason, str) else None,

@@ -125,6 +125,37 @@ def test_event_frame_from_payload():
     )
 
 
+def test_event_frame_normalizes_usage_with_cache_tokens():
+    frame = EventFrame.from_payload({
+        "event": {
+            "type": "assistant/message",
+            "data": {
+                "usage": {
+                    "inputTokens": 91,
+                    "outputTokens": 45,
+                    "totalTokens": 6024,
+                    "cacheReadTokens": 5888,
+                }
+            },
+        },
+    })
+    assert frame is not None
+    usage = frame.usage_metadata()
+    assert usage is not None
+    assert usage.prompt_token_count == 5979
+    assert usage.candidates_token_count == 45
+    assert usage.total_token_count == 6024
+    assert usage.cache_read_input_tokens == 5888
+    assert usage.cache_creation_input_tokens is None
+
+
+def test_event_frame_returns_no_usage_without_usage_payload():
+    frame = EventFrame(event_type="assistant/message", data={})
+    assert frame.usage_metadata() is None
+    frame = EventFrame(event_type="assistant/message", data={"usage": {"inputTokens": 0}})
+    assert frame.usage_metadata() is None
+
+
 def test_event_frame_keeps_data_reference():
     data = {"reason": {"kind": "done"}}
     frame = EventFrame.from_payload({
