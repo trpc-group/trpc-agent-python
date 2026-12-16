@@ -22,7 +22,10 @@ from trpc_agent_sdk.runners import Runner
 from trpc_agent_sdk.plugins.dsh import DSHAgent
 from trpc_agent_sdk.plugins.dsh import DSHConfig
 from trpc_agent_sdk.plugins.dsh import DSHModel
+from trpc_agent_sdk.plugins.dsh import DSHModelProvider
+from trpc_agent_sdk.plugins.dsh import DSHProviderAPI
 from trpc_agent_sdk.plugins.dsh import DSHRunInput
+from trpc_agent_sdk.plugins.dsh import DSHRunModel
 from trpc_agent_sdk.plugins.dsh._agent import _EventConverter
 from trpc_agent_sdk.plugins.dsh._protocol import DeltaFrame
 from trpc_agent_sdk.plugins.dsh._protocol import EventFrame
@@ -176,16 +179,24 @@ def _text(text: str) -> Content:
 
 
 def _dsh_conf(tmp_path, **model_fields):
-    """Build a test DSHConfig with an OpenAI model by default."""
+    """Build a test DSHConfig with one OpenAI-compatible provider by default."""
 
     provider = model_fields.pop("provider", "openai")
     model_name = model_fields.pop("model", "test-model")
-    if provider in ("openai", "openai-responses", "anthropic"):
-        model_fields.setdefault("base_url", "http://gateway")
+    api = model_fields.pop("api", DSHProviderAPI.OPENAI_COMPLETIONS)
+    base_url = model_fields.pop("base_url", "http://gateway")
+    api_key = model_fields.pop("api_key", None)
+    model_kwargs = {key: value for key, value in model_fields.items() if key in ("max_tokens", "reasoning_effort")}
     return DSHConfig(
         profile="test",
         dsh_home=str(tmp_path),
-        model=DSHModel(provider=provider, model=model_name, **model_fields),
+        model=DSHModelProvider(
+            provider=provider,
+            api=api,
+            base_url=base_url,
+            models=[DSHModel(id=model_name, **model_kwargs)],
+            api_key=api_key,
+        ),
     )
 
 
@@ -434,6 +445,42 @@ def _valid_run_input(**overrides):
 def test_validate_run_input_rejects_invalid_fields(overrides, match):
     with pytest.raises((TypeError, ValueError), match=match):
         _agent()._validate_run_input(_valid_run_input(**overrides))
+
+
+def test_validate_run_input_rejects_invalid_model_selection(tmp_path):
+    agent = DSHAgent(name="dsh_agent", dsh_conf=_dsh_conf(tmp_path))
+
+    with pytest.raises(TypeError, match="DSHRunInput.model"):
+        agent._validate_run_input(_valid_run_input(model="not-a-model"))
+
+    with pytest.raises(ValueError, match="unknown DSH provider"):
+        agent._validate_run_input(_valid_run_input(model=DSHRunModel(provider="missing", model="test-model")))
+
+    with pytest.raises(ValueError, match="not configured for provider"):
+        agent._validate_run_input(_valid_run_input(model=DSHRunModel(provider="openai", model="missing")))
+
+    agent._validate_run_input(_valid_run_input(model=DSHRunModel(provider="openai", model="test-model")))
+
+
+def test_validate_run_input_rejects_empty_model_fields(tmp_path):
+    agent = DSHAgent(name="dsh_agent", dsh_conf=_dsh_conf(tmp_path))
+    model = DSHRunModel(provider="openai", model="test-model")
+    model.provider = "   "
+    with pytest.raises(ValueError, match="provider"):
+        agent._validate_run_input(_valid_run_input(model=model))
+
+    model = DSHRunModel(provider="openai", model="test-model")
+    model.model = "   "
+    with pytest.raises(ValueError, match="model"):
+        agent._validate_run_input(_valid_run_input(model=model))
+
+
+def test_validate_run_input_allows_profile_managed_model(tmp_path):
+    agent = DSHAgent(
+        name="dsh_agent",
+        dsh_conf=DSHConfig(profile="test", dsh_home=str(tmp_path)),
+    )
+    agent._validate_run_input(_valid_run_input(model=DSHRunModel(provider="profile-provider", model="profile-model")))
 
 
 def test_two_turns_persist_jsonl_and_meta(tmp_path):
@@ -1128,6 +1175,285 @@ def test_custom_dsh_input_can_append_durable_block(tmp_path):
     asyncio.run(scenario())
 
 
+def test_default_model_is_resolved_into_prompt(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path, model="test-model"),
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        await _run_single_turn(agent, _text("question"))
+        request = runtime.requests[0]
+        assert request.to_params()["model"] == {
+            "provider": "openai",
+            "model": "test-model",
+        }
+
+    asyncio.run(scenario())
+
+
+def test_custom_dsh_input_sets_provider_and_model(tmp_path):
+
+    async def scenario():
+        conf = DSHConfig(
+            profile="test",
+            dsh_home=str(tmp_path),
+            model=[
+                DSHModelProvider(
+                    provider="team-gateway",
+                    api=DSHProviderAPI.OPENAI_COMPLETIONS,
+                    base_url="http://gateway",
+                    models=[DSHModel(id="fast", default=True),
+                            DSHModel(id="pro", reasoning_effort="high")],
+                ),
+                DSHModelProvider(
+                    provider="anthropic-proxy",
+                    api=DSHProviderAPI.ANTHROPIC_MESSAGES,
+                    base_url="http://anthropic",
+                    models=[DSHModel(id="claude-sonnet-4")],
+                ),
+            ],
+        )
+
+        async def custom_dsh_input(ctx, run_input):
+            data = ctx.run_config.custom_data
+            run_input.model = DSHRunModel(provider=data["provider"], model=data["model"])
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=conf,
+            custom_dsh_input=custom_dsh_input,
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        run_config = RunConfig(custom_data={
+            "provider": "anthropic-proxy",
+            "model": "claude-sonnet-4",
+            "tenant": "tenant-a",
+        })
+        ctx = _PrepareContext(run_config=run_config)
+        run_input = await agent._prepare_run(ctx)
+        params = run_input.to_params()
+        assert params["model"] == {
+            "provider": "anthropic-proxy",
+            "model": "claude-sonnet-4",
+        }
+        assert params["meta"] == {
+            "provider": "anthropic-proxy",
+            "model": "claude-sonnet-4",
+            "tenant": "tenant-a",
+        }
+        assert run_input.model.provider == "anthropic-proxy"
+        assert run_input.model.model == "claude-sonnet-4"
+
+    asyncio.run(scenario())
+
+
+def test_custom_dsh_input_uses_reasoning_effort(tmp_path):
+
+    async def scenario():
+
+        async def custom_dsh_input(ctx, run_input):
+            run_input.model.model = "pro"
+            run_input.model.reasoning_effort = "high"
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=DSHConfig(
+                profile="test",
+                dsh_home=str(tmp_path),
+                model=DSHModelProvider(
+                    provider="team-gateway",
+                    api=DSHProviderAPI.OPENAI_COMPLETIONS,
+                    base_url="http://gateway",
+                    models=[DSHModel(id="fast", default=True),
+                            DSHModel(id="pro", reasoning_effort="high")],
+                ),
+            ),
+            custom_dsh_input=custom_dsh_input,
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        run_input = await agent._prepare_run(_PrepareContext())
+        params = run_input.to_params()
+        assert params["model"] == {
+            "provider": "team-gateway",
+            "model": "pro",
+            "reasoningEffort": "high",
+        }
+
+    asyncio.run(scenario())
+
+
+def test_default_model_reasoning_effort_is_resolved_into_prompt(tmp_path):
+
+    async def scenario():
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(
+                tmp_path,
+                model="test-model",
+                reasoning_effort="high",
+            ),
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        await _run_single_turn(agent, _text("question"))
+        assert runtime.requests[0].to_params()["model"] == {
+            "provider": "openai",
+            "model": "test-model",
+            "reasoningEffort": "high",
+        }
+
+    asyncio.run(scenario())
+
+
+def test_custom_dsh_input_model_switch_resolves_target_reasoning_effort(tmp_path):
+
+    async def scenario():
+
+        async def custom_dsh_input(ctx, run_input):
+            run_input.model.model = "pro"
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=DSHConfig(
+                profile="test",
+                dsh_home=str(tmp_path),
+                model=DSHModelProvider(
+                    provider="team-gateway",
+                    api=DSHProviderAPI.OPENAI_COMPLETIONS,
+                    base_url="http://gateway",
+                    models=[
+                        DSHModel(id="fast", default=True, reasoning_effort="low"),
+                        DSHModel(id="pro", reasoning_effort="high"),
+                    ],
+                ),
+            ),
+            custom_dsh_input=custom_dsh_input,
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        run_input = await agent._prepare_run(_PrepareContext())
+        assert run_input.to_params()["model"] == {
+            "provider": "team-gateway",
+            "model": "pro",
+            "reasoningEffort": "high",
+        }
+
+    asyncio.run(scenario())
+
+
+def test_custom_dsh_input_reasoning_effort_override_wins(tmp_path):
+
+    async def scenario():
+
+        async def custom_dsh_input(ctx, run_input):
+            run_input.model.model = "pro"
+            run_input.model.reasoning_effort = "low"
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=DSHConfig(
+                profile="test",
+                dsh_home=str(tmp_path),
+                model=DSHModelProvider(
+                    provider="team-gateway",
+                    api=DSHProviderAPI.OPENAI_COMPLETIONS,
+                    base_url="http://gateway",
+                    models=[
+                        DSHModel(id="fast", default=True, reasoning_effort="low"),
+                        DSHModel(id="pro", reasoning_effort="high"),
+                    ],
+                ),
+            ),
+            custom_dsh_input=custom_dsh_input,
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        run_input = await agent._prepare_run(_PrepareContext())
+        assert run_input.to_params()["model"] == {
+            "provider": "team-gateway",
+            "model": "pro",
+            "reasoningEffort": "low",
+        }
+
+    asyncio.run(scenario())
+
+
+def test_custom_dsh_input_target_without_reasoning_effort_omits_field(tmp_path):
+
+    async def scenario():
+
+        async def custom_dsh_input(ctx, run_input):
+            run_input.model.model = "pro"
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=DSHConfig(
+                profile="test",
+                dsh_home=str(tmp_path),
+                model=DSHModelProvider(
+                    provider="team-gateway",
+                    api=DSHProviderAPI.OPENAI_COMPLETIONS,
+                    base_url="http://gateway",
+                    models=[
+                        DSHModel(id="fast", default=True, reasoning_effort="low"),
+                        DSHModel(id="pro"),
+                    ],
+                ),
+            ),
+            custom_dsh_input=custom_dsh_input,
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        run_input = await agent._prepare_run(_PrepareContext())
+        assert run_input.to_params()["model"] == {
+            "provider": "team-gateway",
+            "model": "pro",
+        }
+
+    asyncio.run(scenario())
+
+
+def test_custom_dsh_input_model_none_omits_model(tmp_path):
+
+    async def scenario():
+
+        async def custom_dsh_input(ctx, run_input):
+            run_input.model = None
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path, reasoning_effort="high"),
+            custom_dsh_input=custom_dsh_input,
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        run_input = await agent._prepare_run(_PrepareContext())
+        assert "model" not in run_input.to_params()
+
+    asyncio.run(scenario())
+
+
 def _converter():
     return _EventConverter(
         invocation_id="inv-1",
@@ -1370,13 +1696,13 @@ def test_custom_persistent_skips_session_state(tmp_path):
 
 class _PrepareContext:
 
-    def __init__(self, cancel_event=None, cancelled=False, steering=None):
+    def __init__(self, cancel_event=None, cancelled=False, steering=None, run_config=None):
         self.app_name = "demo"
         self.user_id = "u1"
         self.agent_name = "dsh_agent"
         self.agent = type("_Agent", (), {"name": "dsh_agent", "instruction": None})()
         self.user_content = _text("question")
-        self.run_config = None
+        self.run_config = run_config
         self.session = type("_Session", (), {"id": "s1", "state": {}})()
         self.invocation_id = "inv-1"
         self.branch = None

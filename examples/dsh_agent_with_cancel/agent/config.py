@@ -9,6 +9,8 @@ import os
 
 from trpc_agent_sdk.plugins.dsh import DSHConfig
 from trpc_agent_sdk.plugins.dsh import DSHModel
+from trpc_agent_sdk.plugins.dsh import DSHModelProvider
+from trpc_agent_sdk.plugins.dsh import DSHProviderAPI
 
 
 def get_model_config() -> tuple[str, str, str]:
@@ -30,10 +32,11 @@ def get_dsh_conf() -> DSHConfig:
     return DSHConfig(
         dsh_home="dsh-home",
         profile="custom",
-        model=DSHModel(
+        model=DSHModelProvider(
             provider="openai",
+            api=DSHProviderAPI.OPENAI_COMPLETIONS,
             base_url=url,
-            model=model_name,
+            models=[DSHModel(id=model_name)],
             api_key=api_key,
         ),
     )

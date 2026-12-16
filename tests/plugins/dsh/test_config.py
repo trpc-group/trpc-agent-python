@@ -8,87 +8,75 @@ import pytest
 
 from trpc_agent_sdk.plugins.dsh import DSHConfig
 from trpc_agent_sdk.plugins.dsh import DSHModel
+from trpc_agent_sdk.plugins.dsh import DSHModelProvider
+from trpc_agent_sdk.plugins.dsh import DSHProviderAPI
+from trpc_agent_sdk.plugins.dsh import DSHRunModel
 
 
-def test_dsh_model_to_spec():
-    model = DSHModel(
-        provider="openai",
-        model="deepseek-chat",
-        reasoning_effort="high",
-        max_tokens=2048,
+def _provider(provider="gateway", models=None, **kwargs):
+    return DSHModelProvider(
+        provider=provider,
+        api=DSHProviderAPI.OPENAI_COMPLETIONS,
         base_url="http://gateway",
-        api_key="key",
+        models=[DSHModel(id="m1"), DSHModel(id="m2")] if models is None else models,
+        **kwargs,
     )
-    assert model.to_spec() == {
-        "provider": "openai",
-        "model": "deepseek-chat",
+
+
+def test_provider_api_enum_values():
+    assert DSHProviderAPI.OPENAI_COMPLETIONS.value == "openai-completions"
+    assert DSHProviderAPI.OPENAI_RESPONSES.value == "openai-responses"
+    assert DSHProviderAPI.ANTHROPIC_MESSAGES.value == "anthropic-messages"
+    assert DSHProviderAPI.GOOGLE_GENERATIVE_AI.value == "google-generative-ai"
+
+
+def test_selected_model_to_spec():
+    assert DSHRunModel(provider="p", model="m").to_spec() == {"provider": "p", "model": "m"}
+    assert DSHRunModel(provider="p", model="m", reasoning_effort="high").to_spec() == {
+        "provider": "p",
+        "model": "m",
         "reasoningEffort": "high",
-        "maxTokens": 2048,
     }
 
 
-def test_dsh_model_to_spec_omits_optional_fields():
-    model = DSHModel(provider="deepseek-official", model="deepseek-flash")
-    assert model.to_spec() == {
-        "provider": "deepseek-official",
-        "model": "deepseek-flash",
-    }
-
-
-@pytest.mark.parametrize("provider", ["openai", "openai-responses", "anthropic"])
-def test_dsh_model_requires_base_url_for_managed_providers(provider):
-    with pytest.raises(ValueError, match="base_url"):
-        DSHModel(provider=provider, model="m")
-    with pytest.raises(ValueError, match="base_url"):
-        DSHModel(provider=provider, model="m", base_url="   ")
-
-
-def test_dsh_model_allows_missing_base_url_for_profile_providers():
-    assert DSHModel(provider="deepseek-official", model="deepseek-flash").base_url is None
-    assert DSHModel(provider="my-gateway", model="qwen3").base_url is None
+@pytest.mark.parametrize("kwargs, match", [
+    ({
+        "provider": "",
+        "model": "m"
+    }, "provider"),
+    ({
+        "provider": "p",
+        "model": ""
+    }, "model"),
+    ({
+        "provider": "p",
+        "model": "m",
+        "reasoning_effort": ""
+    }, "reasoning_effort"),
+])
+def test_selected_model_validation(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        DSHRunModel(**kwargs)
 
 
 @pytest.mark.parametrize("kwargs", [
     {
-        "provider": "",
-        "model": "m"
+        "id": ""
     },
     {
-        "provider": "   ",
-        "model": "m"
+        "id": "   "
     },
     {
-        "provider": "openai",
-        "model": ""
-    },
-    {
-        "provider": "openai",
-        "model": "m",
-        "base_url": "   "
-    },
-    {
-        "provider": "openai",
-        "model": "m",
-        "base_url": "http://gateway",
-        "api_key": "   "
-    },
-    {
-        "provider": "openai",
-        "model": "m",
-        "base_url": "http://gateway",
-        "reasoning_effort": ""
-    },
-    {
-        "provider": "openai",
-        "model": "m",
-        "base_url": "http://gateway",
+        "id": "m",
         "max_tokens": 0
     },
     {
-        "provider": "openai",
-        "model": "m",
-        "base_url": "http://gateway",
+        "id": "m",
         "max_tokens": -1
+    },
+    {
+        "id": "m",
+        "reasoning_effort": ""
     },
 ])
 def test_dsh_model_validation(kwargs):
@@ -96,15 +84,61 @@ def test_dsh_model_validation(kwargs):
         DSHModel(**kwargs)
 
 
-def test_dsh_model_api_key_is_not_in_repr():
-    model = DSHModel(
-        provider="openai",
-        model="m",
+def test_dsh_model_provider_defaults_and_repr():
+    provider = DSHModelProvider(
+        provider="team-gateway",
+        api="openai-completions",
         base_url="http://gateway",
+        models=[DSHModel(id="m1")],
         api_key="secret",
     )
-    assert model.api_key == "secret"
-    assert "secret" not in repr(model)
+    assert provider.api is DSHProviderAPI.OPENAI_COMPLETIONS
+    assert provider.api_key == "secret"
+    assert "secret" not in repr(provider)
+
+
+@pytest.mark.parametrize("kwargs, match", [
+    ({
+        "provider": "",
+        "api": DSHProviderAPI.OPENAI_COMPLETIONS,
+        "base_url": "http://gateway",
+        "models": [DSHModel(id="m")],
+    }, "provider"),
+    ({
+        "provider": "p",
+        "api": "not-a-protocol",
+        "base_url": "http://gateway",
+        "models": [DSHModel(id="m")],
+    }, "api"),
+    ({
+        "provider": "p",
+        "api": DSHProviderAPI.OPENAI_COMPLETIONS,
+        "base_url": "   ",
+        "models": [DSHModel(id="m")],
+    }, "base_url"),
+    ({
+        "provider": "p",
+        "api": DSHProviderAPI.OPENAI_COMPLETIONS,
+        "base_url": "http://gateway",
+        "models": [],
+    }, "models"),
+    ({
+        "provider": "p",
+        "api": DSHProviderAPI.OPENAI_COMPLETIONS,
+        "base_url": "http://gateway",
+        "models": [DSHModel(id="m"), DSHModel(id="m")],
+    }, "duplicate model"),
+    ({
+        "provider": "p",
+        "api": DSHProviderAPI.OPENAI_COMPLETIONS,
+        "base_url": "http://gateway",
+        "models": [DSHModel(id="m")],
+        "api_key": "   ",
+    }, "api_key"),
+])
+def test_dsh_model_provider_validation(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        DSHModelProvider(**kwargs)
 
 
 def test_dsh_config_defaults():
@@ -119,6 +153,7 @@ def test_dsh_config_defaults():
     assert config.initialize_timeout_seconds == 30.0
     assert config.request_timeout_seconds is None
     assert config.shutdown_timeout_seconds == 1.0
+    assert config.default_model() is None
 
 
 def test_dsh_config_env_is_not_shared_between_instances():
@@ -144,12 +179,108 @@ def test_dsh_config_rejects_empty_profile():
         DSHConfig(dsh_home="/data/dsh-home")
 
 
-def test_dsh_config_is_mutable():
+def test_dsh_config_rejects_empty_provider_list():
+    with pytest.raises(ValueError, match="list"):
+        DSHConfig(dsh_home="/data/dsh-home", profile="test", model=[])
+
+
+def test_dsh_config_rejects_duplicate_provider_ids():
+    with pytest.raises(ValueError, match="duplicate"):
+        DSHConfig(
+            dsh_home="/data/dsh-home",
+            profile="test",
+            model=[_provider("gw"), _provider("gw")],
+        )
+
+
+def test_dsh_config_single_model_becomes_default():
+    model = DSHModel(id="m1", reasoning_effort="high")
     config = DSHConfig(
         dsh_home="/data/dsh-home",
         profile="test",
-        model=DSHModel(provider="openai", model="first", base_url="http://gateway"),
+        model=DSHModelProvider(
+            provider="only",
+            api=DSHProviderAPI.OPENAI_COMPLETIONS,
+            base_url="http://gateway",
+            models=[model],
+        ),
     )
-    config.model = DSHModel(provider="openai", model="second", base_url="http://gateway")
-    assert config.model is not None
-    assert config.model.model == "second"
+    assert model.default is False
+    assert config.default_model() == DSHRunModel(
+        provider="only",
+        model="m1",
+        reasoning_effort="high",
+    )
+
+
+def test_dsh_config_default_model_does_not_mutate_shared_models():
+    shared = DSHModel(id="shared")
+    first = DSHConfig(
+        dsh_home="/data/dsh-home",
+        profile="test",
+        model=_provider("first", [shared]),
+    )
+    assert first.default_model() == DSHRunModel(provider="first", model="shared")
+    assert shared.default is False
+
+    second = DSHConfig(
+        dsh_home="/data/dsh-home",
+        profile="test",
+        model=[
+            _provider("first", [shared]),
+            _provider("second", [DSHModel(id="explicit", default=True)]),
+        ],
+    )
+    assert second.default_model() == DSHRunModel(provider="second", model="explicit")
+
+
+def test_dsh_config_multiple_models_require_one_default():
+    with pytest.raises(ValueError, match="default=True"):
+        DSHConfig(
+            dsh_home="/data/dsh-home",
+            profile="test",
+            model=_provider("gw"),
+        )
+
+
+def test_dsh_config_multiple_models_reject_multiple_defaults():
+    with pytest.raises(ValueError, match="default=True"):
+        DSHConfig(
+            dsh_home="/data/dsh-home",
+            profile="test",
+            model=_provider(
+                "gw",
+                models=[DSHModel(id="m1", default=True),
+                        DSHModel(id="m2", default=True)],
+            ),
+        )
+
+
+def test_dsh_config_extracts_explicit_default_model():
+    config = DSHConfig(
+        dsh_home="/data/dsh-home",
+        profile="test",
+        model=[
+            _provider("first", [DSHModel(id="a"), DSHModel(id="b")]),
+            _provider("second", [DSHModel(id="c", reasoning_effort="high", default=True),
+                                 DSHModel(id="d")]),
+        ],
+    )
+    assert config.default_model() == DSHRunModel(
+        provider="second",
+        model="c",
+        reasoning_effort="high",
+    )
+
+
+def test_dsh_config_revalidates_after_model_change():
+    config = DSHConfig(
+        dsh_home="/data/dsh-home",
+        profile="test",
+        model=_provider("first", [DSHModel(id="m1")]),
+    )
+    config.model = _provider("second", [DSHModel(id="other")])
+    assert config.default_model() == DSHRunModel(
+        provider="second",
+        model="other",
+    )

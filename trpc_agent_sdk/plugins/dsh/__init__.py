@@ -8,11 +8,17 @@
 from ._agent import DSHAgent
 from ._config import DSHConfig
 from ._config import DSHModel
+from ._config import DSHModelProvider
+from ._config import DSHProviderAPI
+from ._config import DSHRunModel
 from ._protocol import DSHRunInput
 
 __all__ = [
     "DSHAgent",
     "DSHConfig",
     "DSHModel",
+    "DSHModelProvider",
+    "DSHProviderAPI",
     "DSHRunInput",
+    "DSHRunModel",
 ]
