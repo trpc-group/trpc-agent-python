@@ -16,6 +16,8 @@ from deepseek_harness import JsonObject
 
 from trpc_agent_sdk.types import GenerateContentResponseUsageMetadata
 
+from ._config import DSHRunModel
+
 # Request handlers implemented by the dsh runtime plugins.
 INITIALIZE_HANDLER = "initialize"  # handshake: cwd + default model
 TRPC_PROMPT_HANDLER = "session/trpc-prompt"  # submit one turn
@@ -90,12 +92,25 @@ class DSHRunInput:
     # JS plugins can read it through ``ctx.get('trpcRequestContext')``.
     meta: dict[str, Any] = field(default_factory=dict)
 
+    # Per-turn model selection. When ``DSHConfig.model`` is configured,
+    # ``DSHAgent`` initializes provider/model from the configured default and
+    # resolves ``reasoning_effort`` from the selected model's catalog entry
+    # after ``custom_dsh_input`` unless set explicitly. ``custom_dsh_input``
+    # may adjust its fields or replace it. ``None`` means using the runtime
+    # default model (configured default or profile ``agent-default-model``)
+    # for this turn; it does not keep the previous session selection. When
+    # ``DSHConfig.model`` is not configured, the framework does not validate
+    # this value and forwards it to DSH as-is.
+    model: DSHRunModel | None = None
+
     def to_params(self) -> dict[str, object]:
         """Map this input onto the ``session/trpc-prompt`` parameters.
 
         ``DSHAgent`` validates the input before calling this method. Here we
         only map fields: unset optional values are omitted, and ``jsonl``
-        (including the empty first-turn string) is passed through as-is.
+        (including the empty first-turn string) is passed through as-is. When
+        ``model`` is ``None`` the field is omitted and the server uses the
+        runtime default model.
         """
 
         params: dict[str, object] = {
@@ -107,6 +122,8 @@ class DSHRunInput:
             params["jsonl"] = self.jsonl
         if self.cwd is not None:
             params["cwd"] = self.cwd
+        if self.model is not None:
+            params["model"] = self.model.to_spec()
         return params
 
 

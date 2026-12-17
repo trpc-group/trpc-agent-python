@@ -12,21 +12,29 @@ import pytest
 
 from trpc_agent_sdk.plugins.dsh import DSHConfig
 from trpc_agent_sdk.plugins.dsh import DSHModel
+from trpc_agent_sdk.plugins.dsh import DSHModelProvider
+from trpc_agent_sdk.plugins.dsh import DSHProviderAPI
 from trpc_agent_sdk.plugins.dsh._protocol import EventFrame
 from trpc_agent_sdk.plugins.dsh._protocol import TRPC_CANCEL_HANDLER
 from trpc_agent_sdk.plugins.dsh._protocol import TRPC_STEER_HANDLER
 from trpc_agent_sdk.plugins.dsh._runtime import DSHRuntime
 
 
-def _dsh_conf(tmp_path, **model_fields):
-    provider = model_fields.pop("provider", "openai")
-    model_name = model_fields.pop("model", "test-model")
-    if provider in ("openai", "openai-responses", "anthropic"):
-        model_fields.setdefault("base_url", "http://gateway")
+def _provider(provider="gateway", models=None, **kwargs):
+    return DSHModelProvider(
+        provider=provider,
+        api=kwargs.pop("api", DSHProviderAPI.OPENAI_COMPLETIONS),
+        base_url=kwargs.pop("base_url", "http://gateway"),
+        models=[DSHModel(id="test-model")] if models is None else models,
+        **kwargs,
+    )
+
+
+def _dsh_conf(tmp_path, provider="gateway", models=None, **provider_fields):
     return DSHConfig(
         profile="test",
         dsh_home=str(tmp_path),
-        model=DSHModel(provider=provider, model=model_name, **model_fields),
+        model=_provider(provider, models=models, **provider_fields),
     )
 
 
@@ -67,73 +75,51 @@ def test_framework_patch_custom_persistent_leaves_profile_backend(tmp_path):
     }
 
 
-def test_build_model_conf_supports_openai(tmp_path):
-    runtime = DSHRuntime(_dsh_conf(
-        tmp_path,
-        model="deepseek-chat",
-        base_url="http://gateway",
-        api_key="key",
-    ))
-    assert runtime.env["TRPC_DSH_API_KEY"] == "key"
-    assert "DEEPSEEK_BASE_URL" not in runtime.env
-    assert "DEEPSEEK_API_KEY" not in runtime.env
+def test_build_model_conf_supports_multiple_providers(tmp_path):
+    runtime = DSHRuntime(
+        DSHConfig(
+            profile="test",
+            dsh_home=str(tmp_path),
+            model=[
+                _provider(
+                    "team-gateway",
+                    models=[
+                        DSHModel(id="deepseek-v4-flash", default=True),
+                        DSHModel(id="deepseek-v4-pro", max_tokens=4096),
+                    ],
+                    api_key="key",
+                    headers={"X-Tenant": "team"},
+                ),
+                _provider(
+                    "anthropic-proxy",
+                    api=DSHProviderAPI.ANTHROPIC_MESSAGES,
+                    base_url="http://anthropic",
+                    models=[DSHModel(id="claude-sonnet-4")],
+                ),
+            ],
+        ))
+    assert runtime.env["TRPC_DSH_TEAM_GATEWAY_API_KEY"] == "key"
     assert runtime._build_model_conf() == {
         "id": "llm-pi-ai",
         "config": {
             "providers": {
-                "openai": {
+                "team-gateway": {
                     "api": "openai-completions",
                     "baseURL": "http://gateway",
-                    "apiKeyEnv": "TRPC_DSH_API_KEY",
+                    "apiKeyEnv": "TRPC_DSH_TEAM_GATEWAY_API_KEY",
                     "models": [{
-                        "id": "deepseek-chat"
+                        "id": "deepseek-v4-flash"
+                    }, {
+                        "id": "deepseek-v4-pro",
+                        "maxTokens": 4096,
                     }],
+                    "headers": {
+                        "X-Tenant": "team"
+                    },
                 },
-            },
-        },
-    }
-
-
-def test_build_model_conf_supports_openai_responses(tmp_path):
-    runtime = DSHRuntime(_dsh_conf(
-        tmp_path,
-        provider="openai-responses",
-        model="gpt-5",
-        base_url="http://responses",
-    ))
-    assert runtime._build_model_conf() == {
-        "id": "llm-pi-ai",
-        "config": {
-            "providers": {
-                "openai-responses": {
-                    "api": "openai-responses",
-                    "baseURL": "http://responses",
-                    "apiKeyEnv": "TRPC_DSH_API_KEY",
-                    "models": [{
-                        "id": "gpt-5"
-                    }],
-                },
-            },
-        },
-    }
-
-
-def test_build_model_conf_supports_anthropic(tmp_path):
-    runtime = DSHRuntime(
-        _dsh_conf(
-            tmp_path,
-            provider="anthropic",
-            model="claude-sonnet-4",
-            base_url="http://anthropic",
-        ))
-    assert runtime._build_model_conf() == {
-        "id": "llm-pi-ai",
-        "config": {
-            "providers": {
-                "anthropic": {
+                "anthropic-proxy": {
                     "api": "anthropic-messages",
                     "baseURL": "http://anthropic",
-                    "apiKeyEnv": "TRPC_DSH_API_KEY",
                     "models": [{
                         "id": "claude-sonnet-4"
                     }],
@@ -143,84 +129,45 @@ def test_build_model_conf_supports_anthropic(tmp_path):
     }
 
 
-def test_deepseek_official_uses_env_instead_of_patch(tmp_path):
-    runtime = DSHRuntime(
-        _dsh_conf(
-            tmp_path,
-            provider="deepseek-official",
-            model="deepseek-flash",
-            base_url="https://api.deepseek.com/anthropic",
-            api_key="key",
-        ))
-    assert runtime.env["DEEPSEEK_BASE_URL"] == "https://api.deepseek.com/anthropic"
-    assert runtime.env["DEEPSEEK_API_KEY"] == "key"
-    assert "TRPC_DSH_API_KEY" not in runtime.env
-    assert runtime._build_model_conf() is None
+def test_build_model_conf_without_static_key_keeps_only_user_headers(tmp_path):
+    runtime = DSHRuntime(_dsh_conf(tmp_path, headers={"authorization": "Bearer custom"}))
+    route = runtime._build_model_conf()["config"]["providers"]["gateway"]
+    assert "apiKeyEnv" not in route
+    assert route["headers"] == {"authorization": "Bearer custom"}
 
 
-def test_deepseek_official_overrides_user_env(tmp_path):
+def test_build_model_conf_isolates_static_keys_per_provider(tmp_path):
     runtime = DSHRuntime(
         DSHConfig(
             profile="test",
             dsh_home=str(tmp_path),
-            env={
-                "DEEPSEEK_BASE_URL": "http://user",
-                "DEEPSEEK_API_KEY": "user-key",
-            },
-            model=DSHModel(
-                provider="deepseek-official",
-                model="deepseek-flash",
-                base_url="https://api.deepseek.com/anthropic",
-                api_key="model-key",
-            ),
+            model=[
+                _provider("gateway-1", models=[DSHModel(id="test-model", default=True)], api_key="key-1"),
+                _provider("gateway-2", api_key="key-2"),
+            ],
         ))
-    assert runtime.env["DEEPSEEK_BASE_URL"] == "https://api.deepseek.com/anthropic"
-    assert runtime.env["DEEPSEEK_API_KEY"] == "model-key"
+    routes = runtime._build_model_conf()["config"]["providers"]
+    env_1 = routes["gateway-1"]["apiKeyEnv"]
+    env_2 = routes["gateway-2"]["apiKeyEnv"]
+    assert env_1 != env_2
+    assert runtime.env[env_1] == "key-1"
+    assert runtime.env[env_2] == "key-2"
 
 
-def test_managed_provider_overrides_user_api_key(tmp_path):
+def test_build_model_conf_static_key_overrides_user_env(tmp_path):
     runtime = DSHRuntime(
         DSHConfig(
             profile="test",
             dsh_home=str(tmp_path),
-            env={"TRPC_DSH_API_KEY": "user-key"},
-            model=DSHModel(
-                provider="openai",
-                model="m",
-                base_url="http://gateway",
-                api_key="model-key",
-            ),
+            env={"TRPC_DSH_GATEWAY_API_KEY": "user-key"},
+            model=_provider("gateway", api_key="model-key"),
         ))
-    assert runtime.env["TRPC_DSH_API_KEY"] == "model-key"
+    assert runtime.env["TRPC_DSH_GATEWAY_API_KEY"] == "model-key"
 
 
-def test_user_env_fills_missing_api_key(tmp_path):
-    runtime = DSHRuntime(
-        DSHConfig(
-            profile="test",
-            dsh_home=str(tmp_path),
-            env={"TRPC_DSH_API_KEY": "user-key"},
-            model=DSHModel(
-                provider="openai",
-                model="m",
-                base_url="http://gateway",
-            ),
-        ))
-    assert runtime.env["TRPC_DSH_API_KEY"] == "user-key"
-    assert runtime._build_model_conf() is not None
-
-
-def test_build_model_conf_leaves_unknown_provider_to_profile(tmp_path):
-    runtime = DSHRuntime(
-        DSHConfig(
-            profile="test",
-            dsh_home=str(tmp_path),
-            env={"MY_GATEWAY_API_KEY": "key"},
-            model=DSHModel(provider="custom", model="m"),
-        ))
-    assert runtime.env["MY_GATEWAY_API_KEY"] == "key"
-    assert "TRPC_DSH_API_KEY" not in runtime.env
-    assert runtime._build_model_conf() is None
+def test_build_model_conf_accepts_single_provider(tmp_path):
+    runtime = DSHRuntime(_dsh_conf(tmp_path))
+    assert list(runtime._build_model_conf()["config"]["providers"]) == ["gateway"]
 
 
 def test_build_model_conf_is_none_without_model(tmp_path):

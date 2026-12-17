@@ -8,7 +8,7 @@
 - **框架托管会话快照**：`DSHAgent` 默认 `custom_persistent=False`，每轮 JSONL 写入 `SessionService.state`；首轮 create，后续 seed + resume
 - **用户级 workspace 隔离**：`custom_dsh_input` 按 `user_id` 设置 `cwd`，不同用户各写各的 `dsh-workspace/<user_id>`
 - **流式事件转换**：DSH 的 `session.assistant.delta` / `session.event` / `session.status` 转成 tRPC Event，包含工具调用与工具返回
-- **模型 route 自动生成**：`DSHConfig.model` 的 `openai` / `openai-responses` / `anthropic` 会生成 `llm-pi-ai` route，`api_key` 注入 `TRPC_DSH_API_KEY`；`deepseek-official` 走原生 route，`base_url` / `api_key` 注入 `DEEPSEEK_BASE_URL` / `DEEPSEEK_API_KEY`
+- **模型 route 自动生成**：`DSHConfig.model` 接受 `DSHModelProvider` 或列表，按 `api` 生成 `llm-pi-ai` route 和模型目录；`custom_dsh_input` 可按轮调整 `run_input.model`
 - **两轮工具调用验证**：同一 session 第一轮写 `hello.txt`，第二轮读回文件里的数字，验证跨轮恢复和 workspace 写入
 
 ## Agent 层级结构说明
@@ -20,7 +20,7 @@ dsh_agent (DSHAgent)
 ├── DSHConfig
 │   ├── profile: custom
 │   ├── dsh_home: dsh-home
-│   └── model: DSHModel(provider=openai, base_url=..., model=..., api_key=...)
+│   └── model: DSHModelProvider(provider=openai, api=OPENAI_COMPLETIONS, base_url=..., models=[...], api_key=...)
 ├── DSHRuntime
 │   ├── trpc-jsonrpc-server
 │   ├── trpc-session-backend
@@ -32,7 +32,7 @@ dsh_agent (DSHAgent)
 关键文件：
 
 - [examples/dsh_agent/agent/agent.py](./agent/agent.py)：构建 `DSHAgent`、按用户设置 workspace
-- [examples/dsh_agent/agent/config.py](./agent/config.py)：环境变量读取，构造 `DSHConfig` / `DSHModel`
+- [examples/dsh_agent/agent/config.py](./agent/config.py)：环境变量读取，构造 `DSHConfig` / `DSHModelProvider` / `DSHModel`
 - [examples/dsh_agent/run_agent.py](./run_agent.py)：测试入口，执行 2 个用户 × 2 轮对话
 - [examples/dsh_agent/dsh-home/profiles/custom](./dsh-home/profiles/custom)：DSH profile 模板，可在这里加工具、policy、skills
 
@@ -43,11 +43,14 @@ dsh_agent (DSHAgent)
 ### 1) Agent 组装与模型配置（`agent/agent.py` + `agent/config.py`）
 
 - 使用 `DSHAgent` 组装 DSH Agent，传入 `DSHConfig` 与可选的 `custom_dsh_input`
-- `DSHConfig.model` 使用 `openai` / `openai-responses` / `anthropic` 时，框架生成对应的 `llm-pi-ai` route，并把它注入 `framework.patch.yml`；`base_url` 写进 route 的 `baseURL`，`api_key` 注入子进程的 `TRPC_DSH_API_KEY`
-- `DSHConfig.model` 使用 `deepseek-official` 时，框架不生成 route，`base_url` / `api_key` 分别注入 `DEEPSEEK_BASE_URL` / `DEEPSEEK_API_KEY`
-- `DSHConfig.model` 使用其他 provider 时，route 和凭据由 DSH profile 的 `cordis.patch.yml` 决定；密钥可以通过 `DSHConfig.env` 提供
-- `DSHConfig.model=None` 时不指定模型，由 DSH profile 的 `cordis.patch.yml` 决定
-- `custom_dsh_input` 只调整每轮可变的运行参数（如 `cwd`）；模型只在 `DSHConfig.model` 或 profile 里配置
+- `DSHConfig.model` 接受 `DSHModelProvider` 或 `DSHModelProvider` 列表，框架把每个 provider 生成一条 `llm-pi-ai` route，`api` 选择协议，`base_url` 写进 `baseURL`，`models` 作为该 route 的模型目录
+- `DSHModelProvider.api_key` 是部署级默认凭据，框架为每个 provider 注入独立的环境变量并在 route 里通过 `apiKeyEnv` 引用
+- `DSHModel.default` 决定默认模型：只有一个 `DSHModel` 时自动作为默认模型，不修改 `default` 字段；有多个时要求且只能有一个 `DSHModel(default=True)`，否则 `DSHConfig` 构造时报错
+- `DSHConfig.model` 的 provider/model 列表在 `DSHAgent.init()` 启动 DSH 进程前固定，运行期不支持动态增删或替换；变更模型列表需要重启进程
+- `custom_dsh_input` 可以按轮修改 `run_input.model.provider`、`run_input.model.model`、`run_input.model.reasoning_effort`，或整体替换 `DSHRunModel`；不显式设置 `reasoning_effort` 时，回调结束后按最终选中的模型从 `DSHModel` 目录解析对应值，显式设置优先
+- `run_input.model=None` 表示本轮使用 runtime 默认模型（`DSHConfig.model` 的默认模型或 profile 的 `agent-default-model`），不会沿用上一轮切换过的模型；要沿用上一轮模型需要显式传入同一个 `DSHRunModel`
+- 模型切换时上下文窗口检查、历史压缩和溢出恢复由 DSH 的 `compaction-basic` 处理，Python 侧只传本轮模型选择，不做 token 预估或历史截断
+- `DSHConfig.model=None` 时不生成 route，由 DSH profile 管理默认模型：需要同时在 `cordis.patch.yml` 里配置 `llm-pi-ai` provider 和 `agent-default-model`，只配 provider 时仍会使用 base profile 的默认模型（默认 `deepseek-official/deepseek-flash`）；这种模式下框架不校验 `run_input.model`
 
 ### 2) 会话快照与跨轮恢复（`DSHRuntime` + `trpc-session-backend`）
 
@@ -68,7 +71,7 @@ dsh_agent (DSHAgent)
 ### 4) DSH Profile 与 JS 插件
 
 - `dsh-home/profiles/custom` 是 profile 模板：`package.json` 声明 bundle，`cordis.patch.yml` 放业务自己的 DSH patch
-- 框架启动时把三个 JS 插件复制到 `<profile_dir>/.trpc-agent-XXXX/plugins/`，再通过临时 patch 注入；`destroy()` 时清理
+- 框架启动时把框架 JS 插件复制到 `<profile_dir>/.trpc-agent-XXXX/plugins/`，再通过临时 patch 注入；`destroy()` 时清理
 - `RunConfig.custom_data` 会原样进入 `session/trpc-prompt.meta`，profile 插件可通过 `trpcRequestContext` 读取
 - 要加业务工具、policy、skills，直接改 `cordis.patch.yml` 或 `package.json`；不需要改 Python 侧
 

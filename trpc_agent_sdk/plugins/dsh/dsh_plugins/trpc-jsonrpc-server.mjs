@@ -6,12 +6,18 @@
  *
  *   initialize            { cwd, provider?, model?,
  *                           reasoningEffort?, maxTokens? } -> { serverInfo }
- *   session/trpc-prompt   { sessionId, contentBlocks,
- *                           cwd?, meta, jsonl? }        -> { messageId }
+ *   session/trpc-prompt   { sessionId, contentBlocks, cwd?, meta, jsonl?,
+ *                           model?: { provider, model, reasoningEffort? } }
+ *                                                       -> { messageId }
  *   session/trpc-cancel   { sessionId }                 -> { accepted }
  *   session/trpc-steer    { sessionId, contentBlocks }  -> { accepted }
  *   session/trpc-jsonl    { sessionId }                 -> { jsonl }
  *   shutdown                                          -> {}
+ *
+ * Per-turn `model` is applied through `agent.model.select()` before
+ * `agent.followup()`. When `model` is omitted, the runtime default model
+ * selected during `initialize` is applied instead of keeping a previous
+ * session selection.
  *
  * When `jsonl` is present, the framework manages the session snapshot: an
  * empty `jsonl` means this is the first turn, so the server creates the
@@ -44,13 +50,20 @@
  */
 
 import { resolve } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import { admitEncodedFile, admitEncodedImages } from '@deepseek-ai/dsh-attachment'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { JsonRpcLineTransport } from '@deepseek-ai/dsh-sdk-protocol'
 
 export const name = 'trpc-jsonrpc-server'
-export const inject = ['sdkAppStartup', 'agents', 'llm', 'sessionPersistence', 'trpcRequestContext']
+export const inject = [
+  'sdkAppStartup',
+  'agents',
+  'llm',
+  'sessionPersistence',
+  'trpcRequestContext',
+]
 
 /** One active prompt turn. */
 class RunSession {
@@ -117,6 +130,11 @@ class RunSession {
 
     this.server.agentRuns.set(this.agent, this)
     this.server.requestContext.set({ sessionId: this.req.sessionId, meta: this.req.meta ?? {} })
+    const selectedModel = this.req.model ?? this.server.defaultModel
+    if (selectedModel !== undefined
+      && !RunSession._sameModelSelection(this.agent.model.current(), selectedModel)) {
+      this.agent.model.select(selectedModel)
+    }
 
     const content = await RunSession._durablePromptContent(this.server.ctx, this.req.contentBlocks)
     const message = createUserMessage({
@@ -152,6 +170,13 @@ class RunSession {
     if (this.agent !== undefined) this.server.agentRuns.delete(this.agent)
     this.server.requestContext.clear(this.req.sessionId)
     if (this.handle !== undefined) await this.handle.dispose()
+  }
+
+  static _sameModelSelection(left, right) {
+    if (left === undefined || right === undefined) return left === right
+    return left.provider === right.provider
+      && left.model === right.model
+      && left.reasoningEffort === right.reasoningEffort
   }
 
   static _isEncodedImage(block) {
@@ -247,15 +272,36 @@ class TrpcJsonRpcServer {
     if (this.shuttingDown) throw new Error('trpc-jsonrpc-server is shutting down')
 
     const cwd = resolve(typeof params.cwd === 'string' ? params.cwd : process.cwd())
-    const model = TrpcJsonRpcServer._normalizeModel(params)
-    if (model !== undefined) {
-      await this.ctx.llm.resolveCallConfig(model)
+    let model = TrpcJsonRpcServer._normalizeModel(params)
+    if (model === undefined) {
+      model = this._profileDefaultModel()
     }
+    if (model === undefined) {
+      throw new Error(
+        'DSH initialize requires a model: configure DSHConfig.model or agent-default-model in the DSH profile',
+      )
+    }
+    await this.ctx.llm.resolveCallConfig(model)
 
     this.cwd = cwd
     this.defaultModel = model
     this.initialized = true
     return { serverInfo: { name: 'deepseek-harness-sdk-runtime', version: '0.0.1' } }
+  }
+
+  _profileDefaultModel() {
+    const defaults = this.ctx.get('agentDefaultModel')
+    const selection = defaults?.currentSelection()
+    if (selection === undefined || !selection.provider || !selection.model) {
+      return undefined
+    }
+    return {
+      provider: selection.provider,
+      model: selection.model,
+      ...(selection.reasoningEffort === undefined
+        ? {}
+        : { reasoningEffort: selection.reasoningEffort }),
+    }
   }
 
   static _normalizeModel(params) {
@@ -297,6 +343,7 @@ class TrpcJsonRpcServer {
       jsonl: hasJsonl ? params.jsonl : undefined,
       cwd: typeof params.cwd === 'string' && params.cwd.length > 0 ? params.cwd : undefined,
       meta: params.meta && typeof params.meta === 'object' ? params.meta : {},
+      model: params.model,
     })
   }
 
@@ -432,7 +479,7 @@ class TrpcJsonRpcServer {
 }
 
 export function apply(ctx) {
-  const rootFiber = ctx.root.fiber
+  const rootFiber = ctx[Context.root].fiber
   const transport = new JsonRpcLineTransport(process.stdin, process.stdout)
   const server = new TrpcJsonRpcServer(ctx, transport)
 
