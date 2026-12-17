@@ -18,7 +18,8 @@ from trpc_agent_sdk.cancel import get_cancel_event
 from trpc_agent_sdk.configs import RunConfig
 from trpc_agent_sdk.events import AgentCancelledEvent
 from trpc_agent_sdk.exceptions import RunCancelledException
-from trpc_agent_sdk.runners import Runner
+from trpc_agent_sdk.models import LlmRequest
+from trpc_agent_sdk.models import LlmResponse
 from trpc_agent_sdk.plugins.dsh import DSHAgent
 from trpc_agent_sdk.plugins.dsh import DSHConfig
 from trpc_agent_sdk.plugins.dsh import DSHModel
@@ -31,7 +32,9 @@ from trpc_agent_sdk.plugins.dsh._protocol import DeltaFrame
 from trpc_agent_sdk.plugins.dsh._protocol import EventFrame
 from trpc_agent_sdk.plugins.dsh._protocol import StatusFrame
 from trpc_agent_sdk.plugins.dsh._protocol import TRPC_DSH_SESSION_KEY
+from trpc_agent_sdk.runners import Runner
 from trpc_agent_sdk.sessions import InMemorySessionService
+from trpc_agent_sdk.tools import BaseTool
 from trpc_agent_sdk.types import Blob
 from trpc_agent_sdk.types import Content
 from trpc_agent_sdk.types import FileData
@@ -1820,3 +1823,600 @@ def test_init_failure_clears_runtime(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="boom"):
         asyncio.run(agent.init())
     assert agent._runtime is None
+
+
+class _FrameRuntime(_FakeRuntime):
+    """Yield a fixed frame sequence for callback tests."""
+
+    def __init__(self, frames):
+        super().__init__()
+        self.frames = frames
+
+    async def run(self, run_input):
+        self.requests.append(run_input)
+        self.turn += 1
+        self.final_jsonl = run_input.jsonl or self._create_jsonl(run_input)
+        for frame in self.frames:
+            yield frame
+
+
+def _callback_frames():
+    return [
+        EventFrame(event_type="step/start", data={
+            "turn": 1,
+            "step": 1
+        }),
+        DeltaFrame(kind="reasoning", text="thinking"),
+        DeltaFrame(kind="text", text="answer"),
+        EventFrame(
+            event_type="assistant/message",
+            data={
+                "turn": 1,
+                "step": 1,
+                "message": {
+                    "content": [
+                        {
+                            "type": "reasoning",
+                            "text": "plan"
+                        },
+                        {
+                            "type": "text",
+                            "text": "answer"
+                        },
+                        {
+                            "type": "tool-call",
+                            "id": "c1",
+                            "name": "lookup",
+                            "arguments": '{"city":"Beijing"}',
+                        },
+                    ],
+                },
+                "usage": {
+                    "inputTokens": 10,
+                    "outputTokens": 5,
+                    "cacheReadTokens": 2,
+                    "cacheWriteTokens": 1,
+                    "totalTokens": 18,
+                },
+            },
+        ),
+        EventFrame(
+            event_type="tool/call",
+            data={
+                "turn": 1,
+                "step": 1,
+                "callId": "c1",
+                "name": "lookup",
+                "arguments": '{"city":"Beijing"}',
+            },
+        ),
+        EventFrame(
+            event_type="tool/result",
+            data={
+                "turn": 1,
+                "step": 1,
+                "message": {
+                    "toolCallId": "c1",
+                    "content": [{
+                        "type": "text",
+                        "text": "Sunny"
+                    }],
+                },
+                "meta": {
+                    "source": "weather",
+                    "rows": [1, 2],
+                },
+            },
+        ),
+        StatusFrame(status="idle"),
+    ]
+
+
+def test_callbacks_dispatch_in_event_order_with_existing_objects(tmp_path):
+
+    async def scenario():
+        order = []
+        contexts = []
+        model_requests = []
+        model_responses = []
+        before_tools = []
+        after_tools = []
+
+        async def before_model(ctx, llm_request):
+            contexts.append(ctx)
+            order.append("before_model")
+            model_requests.append(llm_request)
+            return LlmResponse(content=Content(parts=[Part(text="ignored")]))
+
+        def after_model(ctx, llm_response):
+            contexts.append(ctx)
+            order.append("after_model")
+            model_responses.append(llm_response)
+            return LlmResponse(content=Content(parts=[Part(text="ignored")]))
+
+        def before_tool_sync(ctx, tool, args, response):
+            order.append("before_tool_sync")
+            before_tools.append((tool, dict(args), response))
+            return {"result": "ignored"}
+
+        async def before_tool_async(ctx, tool, args, response):
+            await asyncio.sleep(0)
+            order.append("before_tool_async")
+            before_tools.append((tool, dict(args), response))
+
+        async def after_tool(ctx, tool, args, response):
+            await asyncio.sleep(0)
+            order.append("after_tool")
+            after_tools.append((tool, dict(args), dict(response)))
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            before_model_callback=before_model,
+            after_model_callback=after_model,
+            before_tool_callback=[before_tool_sync, before_tool_async],
+            after_tool_callback=after_tool,
+        )
+        runtime = _FrameRuntime(_callback_frames())
+        agent._runtime = runtime
+        ctx = _PrepareContext(cancel_event=asyncio.Event())
+
+        events = [event async for event in agent._run_async_impl(ctx)]
+
+        assert order == [
+            "before_model",
+            "after_model",
+            "before_tool_sync",
+            "before_tool_async",
+            "after_tool",
+        ]
+        assert all(item is ctx for item in contexts)
+
+        llm_request = model_requests[0]
+        assert isinstance(llm_request, LlmRequest)
+        assert llm_request.model is None
+        assert llm_request.contents == []
+        assert llm_request.config is None
+        assert llm_request.tools_dict == {}
+
+        assert len(model_responses) == 1
+        llm_response = model_responses[0]
+        assert isinstance(llm_response, LlmResponse)
+        assert llm_response.partial is False
+        assert not llm_response.interrupted
+        parts = llm_response.content.parts
+        assert [part.text for part in parts if part.text] == ["plan", "answer"]
+        assert parts[0].thought is True
+        function_call = parts[2].function_call
+        assert function_call is not None
+        assert (function_call.id, function_call.name) == ("c1", "lookup")
+        assert function_call.args == {"city": "Beijing"}
+        usage = llm_response.usage_metadata
+        assert usage is not None
+        assert (
+            usage.prompt_token_count,
+            usage.candidates_token_count,
+            usage.total_token_count,
+            usage.cache_read_input_tokens,
+            usage.cache_creation_input_tokens,
+        ) == (13, 5, 18, 2, 1)
+
+        assert len(before_tools) == 2
+        for tool, args, response in before_tools:
+            assert isinstance(tool, BaseTool)
+            assert tool.name == "lookup"
+            assert tool.call_id == "c1"
+            assert args == {"city": "Beijing"}
+            assert response is None
+
+        assert len(after_tools) == 1
+        tool, args, response = after_tools[0]
+        assert isinstance(tool, BaseTool)
+        assert tool.name == "lookup"
+        assert tool.call_id == "c1"
+        assert args == {"city": "Beijing"}
+        assert response == {"result": "Sunny"}
+
+        # Callback return values are ignored: original events still surface.
+        assert _partial_text(events) == "answer"
+        responses = [
+            part.function_response for event in events for part in (event.content.parts if event.content else [])
+            if part.function_response
+        ]
+        assert len(responses) == 1
+        assert responses[0].response == {"result": "Sunny"}
+
+    asyncio.run(scenario())
+
+
+def test_before_model_callback_runs_once_per_run(tmp_path):
+
+    async def scenario():
+        requests = []
+        frames = [
+            EventFrame(event_type="step/start", data={
+                "turn": 1,
+                "step": 1
+            }),
+            EventFrame(
+                event_type="assistant/message",
+                data={
+                    "turn": 1,
+                    "step": 1,
+                    "message": {
+                        "content": [{
+                            "type": "text",
+                            "text": "first"
+                        }]
+                    },
+                },
+            ),
+            EventFrame(event_type="step/start", data={
+                "turn": 1,
+                "step": 2
+            }),
+            EventFrame(
+                event_type="assistant/message",
+                data={
+                    "turn": 1,
+                    "step": 2,
+                    "message": {
+                        "content": [{
+                            "type": "text",
+                            "text": "second"
+                        }]
+                    },
+                },
+            ),
+            StatusFrame(status="idle"),
+        ]
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            before_model_callback=lambda ctx, llm_request: requests.append(llm_request),
+        )
+        agent._runtime = _FrameRuntime(frames)
+
+        [event async for event in agent._run_async_impl(_PrepareContext())]
+
+        assert len(requests) == 1
+        assert isinstance(requests[0], LlmRequest)
+        assert requests[0].contents == []
+
+    asyncio.run(scenario())
+
+
+def test_callbacks_are_fail_open_and_logged(tmp_path, monkeypatch):
+
+    async def scenario():
+        warnings = _warning_messages(monkeypatch)
+        order = []
+
+        def sync_fail(ctx, *args):
+            raise RuntimeError("sync boom")
+
+        async def async_fail(ctx, *args):
+            raise ValueError("async boom")
+
+        def good(ctx, *args):
+            order.append(len(args))
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            before_model_callback=[sync_fail, async_fail, good],
+            after_model_callback=[sync_fail, async_fail, good],
+            before_tool_callback=[sync_fail, good],
+            after_tool_callback=[async_fail, good],
+        )
+        agent._runtime = _FrameRuntime(_callback_frames())
+        events = [event async for event in agent._run_async_impl(_PrepareContext())]
+
+        assert _partial_text(events) == "answer"
+        assert order == [1, 1, 3, 3]
+        warning_text = "\n".join(warnings)
+        assert "before_model callback failed" in warning_text
+        assert "after_model callback failed" in warning_text
+        assert "before_tool callback failed" in warning_text
+        assert "after_tool callback failed" in warning_text
+        assert "sync boom" in warning_text
+        assert "async boom" in warning_text
+
+    asyncio.run(scenario())
+
+
+def test_before_model_callback_waits_for_first_converted_event(tmp_path):
+
+    async def scenario():
+        calls = []
+        frames = [
+            EventFrame(event_type="step/start", data={
+                "turn": 1,
+                "step": 1
+            }),
+            EventFrame(
+                event_type="assistant/attempt",
+                data={
+                    "turn": 1,
+                    "step": 1,
+                    "stream": [],
+                },
+            ),
+            StatusFrame(status="idle"),
+        ]
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            before_model_callback=lambda ctx, llm_request: calls.append(llm_request),
+        )
+        agent._runtime = _FrameRuntime(frames)
+
+        [event async for event in agent._run_async_impl(_PrepareContext())]
+
+        assert calls == []
+
+    asyncio.run(scenario())
+
+
+def test_callbacks_receive_converted_event_objects_directly(tmp_path):
+
+    async def scenario():
+        after_model_events = []
+        before_tool_calls = []
+        after_tool_parts = []
+
+        def after_model(ctx, llm_response):
+            after_model_events.append(llm_response)
+
+        def before_tool(ctx, tool, args, response):
+            before_tool_calls.append((tool.call_id, args))
+
+        def after_tool(ctx, tool, args, response):
+            after_tool_parts.append((tool.call_id, response))
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            after_model_callback=after_model,
+            before_tool_callback=before_tool,
+            after_tool_callback=after_tool,
+        )
+        agent._runtime = _FrameRuntime(_callback_frames())
+        events = [event async for event in agent._run_async_impl(_PrepareContext())]
+
+        assistant_event = next(event for event in events if event.get_function_calls())
+        tool_result_event = next(event for event in events if event.get_function_responses())
+        assert after_model_events == [assistant_event]
+        assert after_model_events[0] is assistant_event
+        assert before_tool_calls[0][0] == "c1"
+        assert before_tool_calls[0][1] is assistant_event.get_function_calls()[0].args
+        function_response = tool_result_event.get_function_responses()[0]
+        assert after_tool_parts == [("c1", function_response.response)]
+        assert after_tool_parts[0][1] is function_response.response
+
+    asyncio.run(scenario())
+
+
+def test_after_model_callback_not_fired_without_assistant_message(tmp_path):
+
+    async def scenario():
+        calls = []
+        frames = [
+            EventFrame(event_type="step/start", data={
+                "turn": 1,
+                "step": 1
+            }),
+            DeltaFrame(kind="text", text="partial"),
+            EventFrame(
+                event_type="assistant/attempt",
+                data={
+                    "turn": 1,
+                    "step": 1,
+                    "stream": [],
+                },
+            ),
+            StatusFrame(status="idle"),
+        ]
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            before_model_callback=lambda ctx, llm_request: calls.append("before_model"),
+            after_model_callback=lambda ctx, llm_response: calls.append("after_model"),
+            before_tool_callback=lambda ctx, tool, args, response: calls.append("before_tool"),
+            after_tool_callback=lambda ctx, tool, args, response: calls.append("after_tool"),
+        )
+        agent._runtime = _FrameRuntime(frames)
+
+        [event async for event in agent._run_async_impl(_PrepareContext())]
+
+        assert calls == ["before_model"]
+
+    asyncio.run(scenario())
+
+
+def test_after_tool_callback_without_before_tool_callback(tmp_path):
+
+    async def scenario():
+        snapshots = []
+
+        def after_tool(ctx, tool, args, response):
+            snapshots.append((tool.name, tool.call_id, dict(args), dict(response)))
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            after_tool_callback=after_tool,
+        )
+        agent._runtime = _FrameRuntime(_callback_frames())
+        [event async for event in agent._run_async_impl(_PrepareContext())]
+
+        assert snapshots == [("lookup", "c1", {"city": "Beijing"}, {"result": "Sunny"})]
+
+    asyncio.run(scenario())
+
+
+def test_tool_callbacks_match_multiple_calls_within_one_run(tmp_path):
+
+    async def scenario():
+        snapshots = []
+
+        def before_tool(ctx, tool, args, response):
+            snapshots.append(("before", tool.name, tool.call_id, dict(args), response))
+
+        def after_tool(ctx, tool, args, response):
+            snapshots.append(("after", tool.name, tool.call_id, dict(args), dict(response)))
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            before_tool_callback=before_tool,
+            after_tool_callback=after_tool,
+        )
+        frames = [
+            EventFrame(
+                event_type="assistant/message",
+                data={
+                    "turn": 1,
+                    "step": 1,
+                    "message": {
+                        "content": [
+                            {
+                                "type": "tool-call",
+                                "id": "c1",
+                                "name": "lookup",
+                                "arguments": '{"city":"Beijing"}',
+                            },
+                            {
+                                "type": "tool-call",
+                                "id": "c2",
+                                "name": "weather",
+                                "arguments": '{"city":"Shanghai"}',
+                            },
+                        ],
+                    },
+                },
+            ),
+            EventFrame(
+                event_type="tool/result",
+                data={
+                    "turn": 1,
+                    "step": 1,
+                    "message": {
+                        "toolCallId": "c2",
+                        "content": [{
+                            "type": "text",
+                            "text": "Shanghai result"
+                        }],
+                    },
+                },
+            ),
+            EventFrame(
+                event_type="tool/result",
+                data={
+                    "turn": 1,
+                    "step": 1,
+                    "message": {
+                        "toolCallId": "c1",
+                        "content": [{
+                            "type": "text",
+                            "text": "Beijing result"
+                        }],
+                    },
+                },
+            ),
+            StatusFrame(status="idle"),
+        ]
+        agent._runtime = _FrameRuntime(frames)
+
+        [event async for event in agent._run_async_impl(_PrepareContext())]
+
+        assert snapshots == [
+            ("before", "lookup", "c1", {
+                "city": "Beijing"
+            }, None),
+            ("before", "weather", "c2", {
+                "city": "Shanghai"
+            }, None),
+            ("after", "weather", "c2", {
+                "city": "Shanghai"
+            }, {
+                "result": "Shanghai result"
+            }),
+            ("after", "lookup", "c1", {
+                "city": "Beijing"
+            }, {
+                "result": "Beijing result"
+            }),
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_tool_callbacks_handle_malformed_and_error_events(tmp_path):
+
+    async def scenario():
+        snapshots = []
+        frames = [
+            EventFrame(
+                event_type="assistant/message",
+                data={
+                    "turn": 1,
+                    "step": 1,
+                    "message": {
+                        "content": [{
+                            "type": "tool-call",
+                            "id": "c2",
+                            "name": "bad_args",
+                            "arguments": "not-json",
+                        }],
+                    },
+                },
+            ),
+            EventFrame(
+                event_type="tool/result",
+                data={
+                    "turn": 1,
+                    "step": 1,
+                    "message": {
+                        "toolCallId": "c2",
+                        "content": [{
+                            "type": "text",
+                            "text": "failed"
+                        }],
+                        "isError": True,
+                    },
+                    "meta": "plain-meta",
+                },
+            ),
+            EventFrame(event_type="tool/result", data={"message": {}}),
+            StatusFrame(status="idle"),
+        ]
+
+        def before_tool(ctx, tool, args, response):
+            snapshots.append(("before", tool.name, tool.call_id, dict(args), response))
+
+        def after_tool(ctx, tool, args, response):
+            snapshots.append(("after", tool.name, tool.call_id, dict(args), dict(response)))
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            before_tool_callback=before_tool,
+            after_tool_callback=after_tool,
+        )
+        agent._runtime = _FrameRuntime(frames)
+        [event async for event in agent._run_async_impl(_PrepareContext())]
+
+        assert snapshots == [
+            ("before", "bad_args", "c2", {
+                "raw": "not-json"
+            }, None),
+            ("after", "bad_args", "c2", {
+                "raw": "not-json"
+            }, {
+                "result": "failed",
+                "is_error": True
+            }),
+        ]
+
+    asyncio.run(scenario())

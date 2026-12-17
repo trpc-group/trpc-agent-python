@@ -1,0 +1,13 @@
+{
+  "name": "dsh-profile-custom",
+  "private": true,
+  "dependencies": {},
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-sdk-app"
+      ]
+    }
+  }
+}
