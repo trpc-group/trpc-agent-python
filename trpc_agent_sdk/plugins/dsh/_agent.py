@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import re
 from collections.abc import AsyncGenerator
@@ -21,14 +22,19 @@ from pydantic import Field
 from pydantic import PrivateAttr
 
 from trpc_agent_sdk.agents import BaseAgent
+from trpc_agent_sdk.agents import CallbackFilter
+from trpc_agent_sdk.agents import ModelCallback
+from trpc_agent_sdk.agents import ToolCallback
 from trpc_agent_sdk.cancel import mark_steering_content
 from trpc_agent_sdk.context import InvocationContext
 from trpc_agent_sdk.events import Event
 from trpc_agent_sdk.exceptions import RunCancelledException
 from trpc_agent_sdk.log import logger
+from trpc_agent_sdk.models import LlmRequest
 from trpc_agent_sdk.sessions import session_key
 from trpc_agent_sdk.telemetry import CustomMetricsReporter
 from trpc_agent_sdk.telemetry import CustomTraceReporter
+from trpc_agent_sdk.tools import BaseTool
 from trpc_agent_sdk.types import Content
 from trpc_agent_sdk.types import FileData
 from trpc_agent_sdk.types import FunctionCall
@@ -61,6 +67,19 @@ class DSHAgent(BaseAgent):
     routes and the default selection live in
     :class:`~trpc_agent_sdk.plugins.dsh.DSHConfig`; when
     ``DSHConfig.model`` is ``None``, the DSH profile owns model configuration.
+
+    Model and tool callbacks reuse the framework callback types
+    (:data:`~trpc_agent_sdk.agents.ModelCallback` and
+    :data:`~trpc_agent_sdk.agents.ToolCallback`) and are triggered from
+    converted tRPC events. ``before_model_callback`` runs once when this run
+    produces its first converted event and receives an empty request; the other
+    callbacks are triggered from converted events. Each callback receives the
+    live converted framework object, runs sequentially, and has its return value
+    ignored; in-place changes to a converted event, its args, or its tool
+    response are kept in the event that is traced, yielded, and stored.
+    Callback exceptions are logged and do not interrupt the DSH run. Events from
+    other DSH sessions (for example a subagent session) are not delivered to
+    this invocation.
     """
 
     dsh_conf: DSHConfig = Field(repr=False, exclude=True)
@@ -132,6 +151,51 @@ class DSHAgent(BaseAgent):
         ...     run_input.cwd = f"/workspace/{ctx.user_id}"
     """
 
+    before_model_callback: ModelCallback | None = Field(default=None, exclude=True)
+    """Optional :data:`~trpc_agent_sdk.agents.ModelCallback` run on the first converted event.
+
+    It is invoked once per run when this run converts its first DSH event, not
+    when the model request is sent, with ``(ctx, LlmRequest())``. The request is
+    intentionally empty because DSH does not expose the model request to
+    Python; changes to it do not affect the DSH run. A single callback or a list
+    is accepted; sync and async callbacks are both supported. Return values are
+    ignored.
+    """
+
+    after_model_callback: ModelCallback | None = Field(default=None, exclude=True)
+    """Optional :data:`~trpc_agent_sdk.agents.ModelCallback` run on ``assistant/message``.
+
+    It is invoked with ``(ctx, llm_response)`` using the converted Event (which
+    inherits from :class:`~trpc_agent_sdk.models.LlmResponse`), so the callback
+    can read content, usage metadata, and ``interrupted``. It runs once per
+    complete assistant message, not for streaming deltas. The event is the live
+    object that is subsequently traced, yielded, and stored; in-place changes
+    to it are kept. Return values are ignored.
+    """
+
+    before_tool_callback: ToolCallback | None = Field(default=None, exclude=True)
+    """Optional :data:`~trpc_agent_sdk.agents.ToolCallback` run on assistant tool calls.
+
+    It is invoked with ``(ctx, tool, args, None)`` for each function call part
+    in a converted assistant event. ``tool`` is a
+    :class:`~trpc_agent_sdk.tools.BaseTool` proxy exposing ``name`` and
+    ``call_id``; ``args`` is the parsed arguments dict from the event. It is
+    not a pre-execution hook: DSH does not wait for callbacks before running
+    the tool. In-place changes to ``args`` are kept in the event; return values
+    are ignored.
+    """
+
+    after_tool_callback: ToolCallback | None = Field(default=None, exclude=True)
+    """Optional :data:`~trpc_agent_sdk.agents.ToolCallback` run on tool results.
+
+    It is invoked with ``(ctx, tool, args, response)`` for each function
+    response part in a converted tool result event. ``args`` comes from the
+    matching assistant function call when available, otherwise ``{}``;
+    ``response`` is the :class:`~trpc_agent_sdk.types.FunctionResponse`
+    response dict. Both are live objects from the event, so in-place changes
+    are kept; return values are ignored.
+    """
+
     _runtime: DSHRuntime | None = PrivateAttr(default=None)
 
     async def init(self) -> None:
@@ -178,6 +242,13 @@ class DSHAgent(BaseAgent):
             author=self.name,
             branch=ctx.branch,
         )
+        callback_invoker = _CallbackInvoker(
+            ctx,
+            before_model_callback=self.before_model_callback,
+            after_model_callback=self.after_model_callback,
+            before_tool_callback=self.before_tool_callback,
+            after_tool_callback=self.after_tool_callback,
+        )
         cancel_event = await ctx.get_cancel_event()
         trace_reporter = CustomTraceReporter(
             agent_name=self.name,
@@ -192,6 +263,7 @@ class DSHAgent(BaseAgent):
             async for frame in runtime.run(run_input):
                 event = converter.convert(frame)
                 if event is not None:
+                    await callback_invoker.on_event(event)
                     trace_reporter.trace_event(ctx, event)
                     metrics_reporter.report_event(ctx, event)
                     yield event
@@ -577,6 +649,108 @@ class DSHAgent(BaseAgent):
             raise ValueError(f"unknown DSH provider {model.provider!r}")
         if not any(item.id == model.model for item in provider.models):
             raise ValueError(f"DSH model {model.model!r} is not configured for provider {model.provider!r}")
+
+
+class _DSHTool(BaseTool):
+    """BaseTool proxy for a tool executed inside DSH."""
+
+    def __init__(self, name: str, call_id: str) -> None:
+        super().__init__(name=name, description="")
+        self.call_id = call_id
+
+    async def _run_async_impl(self, *, tool_context: InvocationContext, args: dict[str, Any]) -> Any:
+        raise RuntimeError("DSH tools execute inside the DeepSeek Harness runtime; "
+                           "the callback tool proxy cannot run them")
+
+
+class _CallbackInvoker:
+    """Dispatch model and tool callbacks for one invocation."""
+
+    def __init__(
+        self,
+        ctx: InvocationContext,
+        *,
+        before_model_callback: ModelCallback | None = None,
+        after_model_callback: ModelCallback | None = None,
+        before_tool_callback: ToolCallback | None = None,
+        after_tool_callback: ToolCallback | None = None,
+    ) -> None:
+        self._ctx = ctx
+        self._before_model_callback = before_model_callback
+        self._after_model_callback = after_model_callback
+        self._before_tool_callback = before_tool_callback
+        self._after_tool_callback = after_tool_callback
+        self._before_model_called = False
+        self._pending_tool_args: dict[str, dict[str, Any]] = {}
+
+    async def on_event(self, event: Event) -> None:
+        """Trigger callbacks for one converted event."""
+
+        if not self._before_model_called:
+            self._before_model_called = True
+            await self._invoke(
+                self._before_model_callback,
+                "before_model",
+                (self._ctx, LlmRequest()),
+            )
+        if event.partial:
+            return
+        responses = event.get_function_responses()
+        if responses:
+            await self._handle_tool_responses(responses)
+            return
+        await self._handle_assistant_event(event)
+
+    async def _handle_tool_responses(self, responses: list[FunctionResponse]) -> None:
+        for response in responses:
+            call_id = response.id or ""
+            args = self._pending_tool_args.pop(call_id, {})
+            await self._invoke(
+                self._after_tool_callback,
+                "after_tool",
+                (
+                    self._ctx,
+                    _DSHTool(response.name or "tool", call_id),
+                    args,
+                    response.response or {},
+                ),
+            )
+
+    async def _handle_assistant_event(self, event: Event) -> None:
+        await self._invoke(
+            self._after_model_callback,
+            "after_model",
+            (self._ctx, event),
+        )
+        for call in event.get_function_calls():
+            call_id = call.id or ""
+            args = call.args or {}
+            if call_id:
+                self._pending_tool_args[call_id] = args
+            await self._invoke(
+                self._before_tool_callback,
+                "before_tool",
+                (
+                    self._ctx,
+                    _DSHTool(call.name or "tool", call_id),
+                    args,
+                    None,
+                ),
+            )
+
+    async def _invoke(
+        self,
+        callbacks: ModelCallback | ToolCallback | None,
+        label: str,
+        callback_args: tuple[Any, ...],
+    ) -> None:
+        for callback in CallbackFilter.canonical_callbacks(callbacks):
+            try:
+                result = callback(*callback_args)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as ex:  # pylint: disable=broad-except
+                logger.warning("DSH %s callback failed: %s", label, ex, exc_info=True)
 
 
 class _EventConverter:
