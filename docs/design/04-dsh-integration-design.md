@@ -153,12 +153,15 @@ DSH 目前还是 developer preview，插件和协议仍在快速迭代。DSHAgen
    │                     │ { sessionId,        │                         │
    │                     │   contentBlocks,    │                         │
    │                     │   jsonl,            │                         │
-   │                     │   cwd?, meta }      │                         │
+   │                     │   cwd?, meta,       │                         │
+   │                     │   model? }          │                         │
    │                     ├─────────────────────┼────────────────────────►│
    │                     │                     │                         ├── jsonl 为空?
    │                     │                     │                         │   ├─ create
    │                     │                     │                         │   └─ seed + resume
-   │                     │                     │                         ├── agent.model.select(default model)
+   │                     │                     │                         ├── agentOptions = defaultModel
+   │                     │                     │                         ├── req.model ?? defaultModel
+   │                     │                     │                         │    → agent.model.select() (不同时)
    │                     │                     │                         ├── agent.followup(input)
    │                     │◄── {messageId} ─────┼─────────────────────────┤ receipt
    │                     │◄── session.assistant.delta ───────────────────┤  流式 chunk
@@ -229,16 +232,19 @@ $DSH_HOME/profiles/my-agent/
 from trpc_agent_sdk.plugins.dsh import DSHAgent
 from trpc_agent_sdk.plugins.dsh import DSHConfig
 from trpc_agent_sdk.plugins.dsh import DSHModel
+from trpc_agent_sdk.plugins.dsh import DSHModelProvider
+from trpc_agent_sdk.plugins.dsh import DSHProviderAPI
 
 agent = DSHAgent(
     name="my_agent",
     dsh_conf=DSHConfig(
         profile="my-agent",
         dsh_home="dsh-home",
-        model=DSHModel(
-            provider="openai",
+        model=DSHModelProvider(
+            provider="team-gateway",
+            api=DSHProviderAPI.OPENAI_COMPLETIONS,
             base_url="https://gateway.example/v1",
-            model="deepseek-chat",
+            models=[DSHModel(id="deepseek-chat")],
             api_key="...",
         ),
     ),
@@ -257,25 +263,34 @@ agent = DSHAgent(
 | `dsh_home` | DSH 的 home 根目录 | 必填；`profiles/`、`attachments/`、`storages/` 都在下面 |
 | `profile` | profile 名字，不是路径 | 必填；`profile="my-agent"` 对应 `<dsh_home>/profiles/my-agent`，需要用户先创建 |
 | `patches` | 额外的 DSH patch 文件 | 例如 `patches=("my.patch.yml",)` |
-| `model` | 模型和网关配置 | `DSHModel(...)`；`None` 表示由 DSH profile 决定 |
+| `model` | provider route 和模型目录 | `DSHModelProvider` 或 `list[DSHModelProvider]`；`None` 表示由 DSH profile 管 route 和默认模型，框架不校验 `DSHRunInput.model`。多个模型时通过 `DSHModel(default=True)` 指定唯一默认模型。模型列表在 `DSHAgent.init()` 启动 DSH 进程前固定，运行期不支持增删或替换 |
 | `runtime_cwd` | dsh 进程的工作目录，也是新会话的默认 cwd | 不填时用 Python 进程 cwd |
-| `env` | 给 dsh 子进程的额外环境变量 | 代理、profile 凭据等；`TRPC_DSH_API_KEY` / `DEEPSEEK_BASE_URL` / `DEEPSEEK_API_KEY` 会被 `DSHModel` 覆盖 |
+| `env` | 给 dsh 子进程的额外环境变量 | 代理、profile 凭据等；provider `api_key` 会用独立的 `TRPC_DSH_<PROVIDER>_API_KEY` 环境变量注入 |
 | `initialize_timeout_seconds` | 启动握手的超时时间 | 秒 |
 | `request_timeout_seconds` | 单次请求等待 DSH 响应的超时时间 | 秒；`None` 表示不设上限 |
 | `shutdown_timeout_seconds` | 关闭 DSH 进程的超时时间 | 秒 |
+
+`DSHModelProvider` 的字段：
+
+| 字段 | 作用 |
+|---|---|
+| `provider` | DSH 的 provider route key，也是 `selection.provider`；不是协议名 |
+| `api` | `DSHProviderAPI` 枚举：`openai-completions` / `openai-responses` / `anthropic-messages` / `google-generative-ai` |
+| `base_url` | 网关地址，写进 route 的 `baseURL` |
+| `models` | 该 provider 下的 `DSHModel` 列表，至少一个 |
+| `api_key` | 可选的部署级默认凭据；每个 provider 使用独立 env 变量，不出现在 `repr` |
+| `headers` | 可选的静态请求头；不要把凭据放这里，使用 `api_key` |
 
 `DSHModel` 的字段：
 
 | 字段 | 作用 |
 |---|---|
-| `provider` | DSH 的 provider id。`openai` / `openai-responses` / `anthropic` 由框架生成 route；`deepseek-official` 用 base profile 的原生 route；其他 id 由用户 profile 注册 |
-| `base_url` | 托管 provider 必填，写进 route 的 `baseURL`；`deepseek-official` 可选，注入 `DEEPSEEK_BASE_URL`；其他 provider 忽略 |
-| `model` | 模型 id，例如 `model="deepseek-chat"` |
-| `api_key` | 具体凭据。托管 provider 注入 `TRPC_DSH_API_KEY`；`deepseek-official` 注入 `DEEPSEEK_API_KEY`；其他 provider 忽略；不出现在 `repr` |
-| `max_tokens` | 可选的输出 token 上限 |
-| `reasoning_effort` | 可选的推理强度 |
+| `id` | 模型 id，例如 `id="deepseek-chat"`；写入 route `models[].id` 和 `selection.model` |
+| `max_tokens` | 可选的输出 token 默认上限，写入 route `models[].maxTokens` |
+| `reasoning_effort` | 可选的推理强度，选择模型时发给 DSH 的 `reasoningEffort`；回调没有显式设置时按最终选中的模型从目录解析，回调显式设置优先 |
+| `default` | 是否作为默认模型；只有一个 `DSHModel` 时自动作为默认模型（不修改 `default` 字段），有多个时必须且只能有一个为 `True` |
 
-`DSHConfig.env` 先应用，框架的保留变量后覆盖：用户填了同名变量时，`DSHModel` 里非空的 `base_url` / `api_key` 会覆盖它；`DSHModel` 没填时保留用户的值。其他变量原样传给 DSH 子进程。
+`DSHConfig.env` 先应用，框架生成的 provider 凭据环境变量后覆盖；其他变量原样传给 DSH 子进程。
 
 一个完整例子：
 
@@ -285,10 +300,14 @@ DSHConfig(
     dsh_home="/data/dsh-home",
     runtime_cwd="/workspace/shared",
     env={"HTTP_PROXY": "http://proxy:8080"},
-    model=DSHModel(
-        provider="openai",
+    model=DSHModelProvider(
+        provider="team-gateway",
+        api=DSHProviderAPI.OPENAI_COMPLETIONS,
         base_url="https://gateway.example/v1",
-        model="deepseek-chat",
+        models=[
+            DSHModel(id="deepseek-chat", default=True),
+            DSHModel(id="deepseek-reasoner", reasoning_effort="high"),
+        ],
         api_key=os.environ["GATEWAY_API_KEY"],
     ),
 )
@@ -317,7 +336,9 @@ DSHConfig(
 - `DSHRunInput.cwd`：在 `custom_dsh_input` 里按用户或请求覆盖；只对新建会话生效。
 - `cwd` 必须是已存在的绝对路径。
 
-`model=None` 时不强制指定模型，由 DSH profile 的默认配置决定；需要固定模型时填 `DSHModel`。
+`model=None` 时不生成 route，由 DSH profile 管理模型配置。用户自己维护 profile 时，需要在 `cordis.patch.yml` 里同时配置 `llm-pi-ai` provider 和 `agent-default-model`；只配了 provider 没配 `agent-default-model` 时，DSH 会继续使用 base profile 的默认值（默认是 `deepseek-official/deepseek-flash`），能否调用成功取决于该默认 route 是否可用。`DSHConfig.model=None` 时框架不校验 `DSHRunInput.model`，有值就直接透传给 DSH；需要框架生成默认模型并校验 `DSHRunInput.model` 的 provider/model 目录时，配置 `DSHModelProvider`。
+
+`DSHConfig.model` 应在 `DSHAgent.init()` 启动 DSH 进程前配置好，框架会在初始化时据此生成 `llm-pi-ai` route；运行中修改 `DSHConfig.model` 不是支持的用法，DSH 子进程的 route 不会更新，需要变更模型列表时重启进程生效。DSH 的 `llm-pi-ai` route set 在 adapter 注册时确定，动态增删 provider/model 需要重新注册或重启 `llm-pi-ai` adapter，期间模型解析会返回 `NO_ADAPTER`，实测有约 1.5 秒的暂停窗口，服务进程不能接受这种中断，所以模型列表按启动前配置固定。
 
 **单轮定制：custom_dsh_input。**
 
@@ -357,10 +378,11 @@ agent = DSHAgent(
     dsh_conf=DSHConfig(
         profile="my-agent",
         dsh_home="dsh-home",
-        model=DSHModel(
-            provider="openai",
+        model=DSHModelProvider(
+            provider="team-gateway",
+            api=DSHProviderAPI.OPENAI_COMPLETIONS,
             base_url="https://gateway.example/v1",
-            model="deepseek-chat",
+            models=[DSHModel(id="deepseek-chat")],
         ),
     ),
     custom_dsh_input=custom_dsh_input,
@@ -378,6 +400,7 @@ agent = DSHAgent(
 | `cwd` | 新会话的工作目录 | 按 user / 租户隔离 workspace；只对首轮生效 |
 | `jsonl` | 会话快照 | `custom_persistent=False` 时默认已从 state 填好；首轮是空字符串，后续轮是上一轮快照，业务要接管时直接赋值。快照 header 里带 DSH session format version，JS 后端会拿它和 `SESSION_FORMAT_VERSION` 校验。`custom_persistent=True` 时始终是 `None`，不允许赋值 |
 | `meta` | 透传给业务插件的元数据 | 业务对象先 `json.dumps` 成字符串，JS 插件里 `JSON.parse` |
+| `model` | 本轮的 `DSHRunModel(provider, model, reasoning_effort)` | 配置了 `DSHConfig.model` 时默认填好默认模型的 `provider` / `model`，`reasoning_effort` 在回调后按最终选中模型的目录条目解析；`DSHConfig.model=None` 时默认为 `None`；可以修改 `run_input.model.provider` / `model` / `reasoning_effort`，或整体替换成新的 `DSHRunModel`。值为 `None` 表示本轮使用 runtime 默认模型（配置的默认模型或 profile 的 `agent-default-model`），不会沿用上一轮 session 里切过的模型 |
 
 框架会自动处理 `Content` 里的内容，用户通常只需要关心哪些 part 能直接用：
 
@@ -440,6 +463,8 @@ import asyncio
 from trpc_agent_sdk.plugins.dsh import DSHAgent
 from trpc_agent_sdk.plugins.dsh import DSHConfig
 from trpc_agent_sdk.plugins.dsh import DSHModel
+from trpc_agent_sdk.plugins.dsh import DSHModelProvider
+from trpc_agent_sdk.plugins.dsh import DSHProviderAPI
 from trpc_agent_sdk.configs import RunConfig
 from trpc_agent_sdk.runners import Runner
 from trpc_agent_sdk.sessions import InMemorySessionService
@@ -453,10 +478,11 @@ async def main():
         dsh_conf=DSHConfig(
             profile="my-agent",
             dsh_home="dsh-home",
-            model=DSHModel(
-                provider="openai",
+            model=DSHModelProvider(
+                provider="team-gateway",
+                api=DSHProviderAPI.OPENAI_COMPLETIONS,
                 base_url="https://gateway.example/v1",
-                model="deepseek-chat",
+                models=[DSHModel(id="deepseek-chat")],
                 api_key="...",
             ),
         ),
@@ -545,7 +571,7 @@ trpc_agent_sdk/
 │   └── dsh/
 │       ├── __init__.py              # 唯一公开入口
 │       ├── _agent.py                # DSHAgent / _EventConverter
-│       ├── _config.py               # DSHConfig / DSHModel
+│       ├── _config.py               # DSHConfig / DSHModelProvider / DSHModel / DSHProviderAPI
 │       ├── _protocol.py             # handler 常量 / DSHRunInput / Frame
 │       ├── _runtime.py              # DSHRuntime
 │       ├── _client.py               # DshClient
@@ -560,8 +586,11 @@ trpc_agent_sdk/
 | 符号 | 用途 |
 |---|---|
 | `DSHAgent` | Agent 本体，负责 `init()` / `destroy()` / `run_async()` |
-| `DSHConfig` | DSH 启动、workspace 和模型配置 |
-| `DSHModel` | 模型 provider / model / 网关配置 |
+| `DSHConfig` | DSH 启动、workspace、provider/model 目录和默认选择 |
+| `DSHModelProvider` | 一条 provider route：route key、协议枚举、网关、模型列表、默认凭据 |
+| `DSHModel` | provider 下的一个模型条目：`id` / `max_tokens` / `reasoning_effort` / `default` |
+| `DSHProviderAPI` | `llm-pi-ai` 协议枚举 |
+| `DSHRunModel` | 每轮传给 DSH 的 `provider` / `model` / `reasoning_effort` 选择 |
 | `DSHRunInput` | 每轮 `session/trpc-prompt` 的请求对象，`custom_dsh_input` 的入参 |
 
 `DSHRuntime`、`DshClient`、`Frame` 都是内部实现，不放进 `__all__`。`TRPC_DSH_SESSION_KEY` 只是
@@ -601,7 +630,7 @@ class DSHAgent(BaseAgent):
         custom_persistent: bool = False,
         custom_dsh_input: Callable[
             [InvocationContext, DSHRunInput],
-            Awaitable[DSHRunInput],
+            Awaitable[None],
         ] | None = None,
     ) -> None:
         super().__init__(name=name, description=description,
@@ -683,6 +712,11 @@ class DSHAgent(BaseAgent):
             raw = ctx.session.state.get(TRPC_DSH_SESSION_KEY)
             jsonl = raw if isinstance(raw, str) else ""
 
+        default_model = self.dsh_conf.default_model()
+        if default_model is not None:
+            # reasoning_effort 留到回调后按最终选中模型解析。
+            default_model = DSHRunModel(provider=default_model.provider, model=default_model.model)
+
         run_input = DSHRunInput(
             session_id=session_key(ctx.app_name, ctx.user_id, ctx.session.id),
             content_blocks=self._default_content_blocks(ctx.user_content),
@@ -690,6 +724,7 @@ class DSHAgent(BaseAgent):
             cwd=str(self._runtime.runtime_cwd),
             jsonl=jsonl,
             meta=dict(ctx.run_config.custom_data) if ctx.run_config else {},
+            model=default_model,
         )
         if self.custom_dsh_input is not None:
             built = await self.custom_dsh_input(ctx, run_input)
@@ -698,12 +733,14 @@ class DSHAgent(BaseAgent):
         if self.custom_persistent and run_input.jsonl is not None:
             raise ValueError("custom_dsh_input must not set jsonl when custom_persistent=True")
         self._validate_run_input(run_input)
+        if run_input.model is not None:
+            self._resolve_reasoning_effort(run_input.model)
         return run_input
 ```
 
 `init()` / `destroy()` 是应用生命周期，不是每轮调用。`_run_async_impl` 只做编排：先 `ctx.raise_if_cancelled()` 做入口检查，再 `_prepare_run()` 构造本轮 `DSHRunInput`，再创建本轮专属的 `_EventConverter`，把 runtime 产出的 `Frame` 转成 tRPC Event；每收到一个 frame 检查一次 `ctx.get_cancel_event()`，置位就发 `session/trpc-cancel`（见下面「取消」），同一个检查点上也调 `ctx.consume_steering()`，有内容就发 `session/trpc-steer`（见下面「Steering」）。`custom_persistent=False` 时，正常完成或 `runtime.run()` 抛错后调 `session/trpc-jsonl` 取回最终 JSONL，放进不可见 Event 的 `actions.state_delta`，由 Runner 写回 `Session.state`；调用方提前停止消费或任务取消时，Runner 已经退栈，不会继续消费新的 Event，这两种场景不在当前支持范围。`custom_persistent=True` 时不读也不写 `Session.state`，prompt 不带 `jsonl`，结束后也不调 `get_jsonl()`。`DSHRunInput` 本身就是 `session/trpc-prompt` 的请求对象，不再额外定义 `TrpcPromptRequest`。
 
-`_prepare_run()` 负责默认值和校验：托管模式从 `Session.state[TRPC_DSH_SESSION_KEY]` 读上一轮快照，首轮没有这个 key 时按空串处理；用户自管模式始终把 `jsonl` 置为 `None`。`content_blocks` 的默认转换支持 text、inline_data 和 base64 data URI；不支持的 `file_data` 只打 warning 并跳过该 part，不中断本轮。构造完 `DSHRunInput` 后交给可选的 `custom_dsh_input`，最后统一校验 `session_id`、`content_blocks`、`jsonl`、`cwd`、`meta`；`to_params()` 只做字段映射，不再承担校验。
+`_prepare_run()` 负责默认值和校验：托管模式从 `Session.state[TRPC_DSH_SESSION_KEY]` 读上一轮快照，首轮没有这个 key 时按空串处理；用户自管模式始终把 `jsonl` 置为 `None`。`content_blocks` 的默认转换支持 text、inline_data 和 base64 data URI；不支持的 `file_data` 只打 warning 并跳过该 part，不中断本轮。构造完 `DSHRunInput` 后交给可选的 `custom_dsh_input`，最后统一校验 `session_id`、`content_blocks`、`jsonl`、`cwd`、`meta`、`model`；`DSHConfig.model` 有配置时还会校验 `model` 的 provider/model id 是否在配置目录中。`to_params()` 只做字段映射，不再承担校验。
 
 **取消。**
 
@@ -946,7 +983,7 @@ DSHRuntime (Python)            DSHProcess                          DSH AgentLoop
    │ rpc.subscribe(sessionId)     │                                      │
    │ session/trpc-prompt          │                                      │
    │ { sessionId, contentBlocks,  │                                      │
-   │   jsonl, cwd, meta }         │                                      │
+   │   jsonl, cwd, meta, model? } │                                      │
    ├─────────────────────────────►│                                      │
    │                              │ startRun(req)                        │
    │                              │ jsonl 为空?                          │
@@ -954,6 +991,8 @@ DSHRuntime (Python)            DSHProcess                          DSH AgentLoop
    │                              │  │        { meta: { cwd } })         │
    │                              │  └─ 否 → backend.seed(jsonl)         │
    │                              │           + agents.resume(...)       │
+   │                              │ (req.model ?? defaultModel)          │
+   │                              │   不同才 agent.model.select(...)     │
    │                              │ subscribe assistant-stream           │
    │                              │ agent.followup(userMessage)          │
    │◄── receipt {messageId} ──────┤                                      │
@@ -989,16 +1028,33 @@ DSHAgent
 `DSHAgent` 的类定义见本节开头；下面是它依赖的类型和 runtime 接口。
 
 ```python
+class DSHProviderAPI(str, Enum):
+    OPENAI_COMPLETIONS = "openai-completions"
+    OPENAI_RESPONSES = "openai-responses"
+    ANTHROPIC_MESSAGES = "anthropic-messages"
+    GOOGLE_GENERATIVE_AI = "google-generative-ai"
+
 @dataclass(kw_only=True)
 class DSHModel:
-    provider: str
-    base_url: str | None = None
-    model: str
-    api_key: str | None = None
+    id: str
     max_tokens: int | None = None
     reasoning_effort: str | None = None
+    default: bool = False
 
-    def to_spec(self) -> dict[str, Any]: ...
+@dataclass
+class DSHRunModel:
+    provider: str
+    model: str
+    reasoning_effort: str | None = None
+
+@dataclass(kw_only=True)
+class DSHModelProvider:
+    provider: str
+    api: DSHProviderAPI
+    base_url: str
+    models: list[DSHModel]
+    api_key: str | None = None
+    headers: dict[str, str] = field(default_factory=dict)
 
 @dataclass
 class DSHConfig:
@@ -1006,7 +1062,7 @@ class DSHConfig:
     dsh_home: str | None = None
     profile: str | None = None
     patches: tuple[str, ...] = ()
-    model: DSHModel | None = None
+    model: DSHModelProvider | list[DSHModelProvider] | None = None
     runtime_cwd: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     initialize_timeout_seconds: float = 30.0
@@ -1020,10 +1076,10 @@ class DSHRunInput:
     cwd: str | None = None
     jsonl: str | None = None
     meta: dict[str, Any] = field(default_factory=dict)
+    model: DSHRunModel | None = None
 
     def to_params(self) -> dict[str, object]:
-        # 只做字段映射；jsonl 为 None 时不输出，包括空串在内原样传给 DSH。
-        # 完整校验在 DSHAgent._prepare_run() 里完成。
+        # model 为 None 时不输出，服务端使用 runtime 默认模型；jsonl 为 None 时不输出。
         ...
 
 # Notification 直接用 deepseek_harness.Notification（method + payload）
@@ -1081,7 +1137,7 @@ class DshClient:
 | `dsh_conf` | `DSHConfig` | 启动、workspace 和模型配置；必填 |
 | `description` | `str` | Agent 描述，可选 |
 | `custom_persistent` | `bool` | 默认 `False`：框架托管 JSONL；`True`：用户插件负责存取 JSONL，框架不传 `jsonl`、不调 `session/trpc-jsonl`、不写 `Session.state` |
-| `custom_dsh_input` | `Callable[[InvocationContext, DSHRunInput], Awaitable[None]] \| None` | 单轮回调；原地改 `run_input` 的 content_blocks / cwd / meta，不需要返回值；`custom_persistent=False` 时还可以改 jsonl。默认转换跳过的 `file_data` 可以在这里补 block |
+| `custom_dsh_input` | `Callable[[InvocationContext, DSHRunInput], Awaitable[None]] \| None` | 单轮回调；原地改 `run_input` 的 content_blocks / cwd / meta / model，不需要返回值；`custom_persistent=False` 时还可以改 jsonl。默认转换跳过的 `file_data` 可以在这里补 block |
 
 `DSHConfig` 的字段分三组：
 
@@ -1090,9 +1146,9 @@ class DshClient:
 | `dsh_bin` / `patches` / `env` / 三个 timeout | 原样映射到 `HarnessConfig` |
 | `dsh_home` / `profile` | 必填；`dsh_home` 是 DSH home，`profile` 是用户提前创建好的 profile 名字 |
 | `runtime_cwd` | dsh 子进程的工作目录，也是新会话的默认 cwd；不填时用 Python 进程 cwd |
-| `model` | `DSHModel \| None`；模型和网关配置。`None` 表示由 DSH profile 决定，不生成 route |
+| `model` | `DSHModelProvider \| list[DSHModelProvider] \| None`；provider route 和模型目录。`None` 表示由 DSH profile 决定 route 和默认模型（读取 `agentDefaultModel`），不生成 route，也不校验 `DSHRunInput.model`；多个模型时必须且只能有一个 `DSHModel(default=True)` |
 
-`DSHConfig` 和 `DSHRunInput` 都是普通 dataclass，不是 frozen；`DSHConfig` 允许构造后调整，`DSHRunInput` 允许 callback 原地改。`DSHConfig` 的调整要在构造 `DSHAgent` 之前完成；运行中改字段不会重启子进程。`DSHModel.api_key` 不出现在 `repr` 里，`DSHAgent.dsh_conf` 也设为 `exclude=True`。
+`DSHConfig` 和 `DSHRunInput` 都是普通 dataclass，不是 frozen；`DSHConfig` 允许构造后调整，`DSHRunInput` 允许 callback 原地改。`DSHConfig` 的调整要在构造 `DSHAgent` 之前完成；运行中改字段不会重启子进程。`DSHModelProvider.api_key` 不出现在 `repr` 里，`DSHAgent.dsh_conf` 也设为 `exclude=True`。
 
 `dsh_home` 是 DSH 的 home 根目录，`profile` 只是 profile 的名字，两者按 DSH 的目录约定拼出真正的 profile 目录：
 
@@ -1132,18 +1188,23 @@ examples/dsh_agent/
 | 方法 | 职责 |
 |---|---|
 | `__init__` | 保存 `dsh_conf` / `custom_dsh_input`；不创建 `DSHRuntime` |
-| `init()` | 首次调用时创建 `DSHRuntime`，再转调 `DSHRuntime.init()`，拉起 dsh、完成握手；模型来自 `DSHConfig.model`；顺序重复调用 no-op |
+| `init()` | 首次调用时创建 `DSHRuntime`，再转调 `DSHRuntime.init()`，拉起 dsh、完成握手；`DSHConfig.model` 有配置时模型来自该配置，为 `None` 时从 DSH profile 的 `agent-default-model` 读取默认模型；顺序重复调用 no-op |
 | `destroy()` | 转调 `DSHRuntime.destroy()`，shutdown、回收子进程，并把 `_runtime` 置空；顺序重复调用 no-op |
-| `_prepare_run(ctx)` | 构造本轮 `DSHRunInput`：转换 text / inline_data / base64 data URI，跳过不支持的 `file_data` 并打 warning；托管模式从 `Session.state` 读 JSONL，用户自管模式用 `None`；跑 `custom_dsh_input`，校验 jsonl 和整体字段 |
+| `_prepare_run(ctx)` | 构造本轮 `DSHRunInput`：转换 text / inline_data / base64 data URI，跳过不支持的 `file_data` 并打 warning；托管模式从 `Session.state` 读 JSONL，用户自管模式用 `None`；跑 `custom_dsh_input`，校验 jsonl 和整体字段，再按最终选中的模型解析默认 `reasoning_effort` |
 | `_run_async_impl(ctx)` | 创建 `_EventConverter`、消费 `Frame` 并 yield tRPC Event；托管模式在正常完成或 `runtime.run()` 抛错后通过 `session/trpc-jsonl` 取回最终 JSONL，放进不可见 Event 的 `state_delta` |
 
-`DSHRuntime.init()` 负责发 `initialize`。模型来自 `DSHConfig.model`：
+`DSHConfig.__post_init__` 会调用 `default_model()` 校验并提取默认模型：只有一个 `DSHModel` 时直接把它作为默认模型返回，不修改它的 `default` 字段；有多个 `DSHModel` 时必须且只能有一个 `default=True`，否则抛 `ValueError`。`default_model()` 每次调用都会从 `DSHConfig.model` 的当前配置重新计算，返回对应的 `DSHRunModel`；`DSHConfig.model` 为 `None` 时返回 `None`。
 
-- `openai` / `openai-responses` / `anthropic` 是托管 provider：生成 `llm-pi-ai` route，`baseURL` 来自 `base_url`，`apiKeyEnv` 固定为 `TRPC_DSH_API_KEY`，密钥由 `api_key` 注入子进程环境。
-- `deepseek-official`：不生成 patch，`base_url` / `api_key` 注入 `DEEPSEEK_BASE_URL` / `DEEPSEEK_API_KEY`。
-- 其他 provider：不生成 patch，route 和凭据由用户 profile / `DSHConfig.env` 提供。
+`DSHRuntime.init()` 负责发 `initialize`。模型来自 `DSHConfig.model` 解析出的默认 provider/model：
 
-`DSHModel.to_spec()` 生成 `initialize` 顶层的 `provider` / `model` / `reasoningEffort` / `maxTokens`；`base_url` / `api_key` 不通过 JSON-RPC 传。
+- `DSHModelProvider` 或列表中的每一项生成一条 `llm-pi-ai` route：`provider` 是 route key，`api` 是协议，`base_url` 写 `baseURL`，`models` 写模型目录（`max_tokens` 写该模型的 `maxTokens`）。
+- provider 设置了 `api_key` 时，框架注入独立的 `TRPC_DSH_<PROVIDER>_API_KEY` 环境变量，并在 route 里用 `apiKeyEnv` 引用。
+- `DSHConfig.model=None` 时不生成 patch，由 DSH profile 决定 route 和默认模型。此时 `initialize` 不带 provider/model，`trpc-jsonrpc-server` 会从 `ctx.get('agentDefaultModel')?.currentSelection()` 读取 profile 的默认选择并校验后使用；如果 profile 没有 `agentDefaultModel` 或 selection 为空，`initialize` 抛明确错误。用户自己配 profile 时，`llm-pi-ai` provider 和 `agent-default-model` 都需要配好，否则模型调用失败由用户配置负责。
+- `DSHConfig.model` 有配置时，`initialize` 由 Python 序列化 `default_model()` 得到 `provider` / `model` / `reasoningEffort` 传给 server，`DSHRunInput.model` 按配置的 provider/model 目录校验；`DSHConfig.model=None` 时框架不校验 `DSHRunInput.model`，由 DSH 侧处理。
+
+`DSHRunModel.to_spec()` 生成 `initialize` 和每轮 `session/trpc-prompt` 使用的 `provider` / `model` / `reasoningEffort`；`base_url` / `api_key` / `apiKeyEnv` 不通过 JSON-RPC 传。`_prepare_run` 初始化 `DSHRunInput.model` 时只填默认模型的 `provider` / `model`，不预填默认模型的 `reasoning_effort`（`DSHConfig.model=None` 时为 `None`）；每轮 `custom_dsh_input` 可以直接改它的 `provider` / `model` / `reasoning_effort` 字段或整体替换成新的 `DSHRunModel`。回调结束后、校验通过后，如果 `reasoning_effort` 仍为 `None`，框架按最终选中的 `provider/model` 从模型目录解析对应 `DSHModel.reasoning_effort`；回调显式设置的非空值优先，目标模型没有配置时省略 `reasoningEffort`。这样只修改 `provider` / `model` 不会错误继承默认模型的 effort。`run_input.model=None` 时 `to_params()` 省略 `model` 字段，`trpc-jsonrpc-server` 会按 runtime 默认模型执行本轮选择；要沿用上一轮模型需要显式传入同一个 `DSHRunModel`。
+
+模型切换时的上下文窗口检查、历史压缩和溢出恢复由 DSH 负责：DSH base profile 默认启用 `compaction-basic`（`auto=true`），在 `agent/request` 上发现请求模型变化时，会在提交新请求 header 前按目标模型的 `contextWindow` / `maxTokens` 和 compaction 策略检查上下文压力；超过阈值会先对历史做 prune / summarize，降到阈值以下才继续，压缩失败会抛 `MODEL_SWITCH_COMPACTION_FAILED` 并保留旧请求模型。请求如果仍触发上下文溢出，`agent/request-error` 会对 `CONTEXT_WINDOW_EXCEEDED` 执行 overflow recovery 并重试。容量来自 `llm-pi-ai` 模型目录（自定义 route 未显式声明时使用 pi-ai 默认容量）；Python 侧只透传本轮模型选择，不做 token 预估、历史截断或压缩，也不单独提供 `context_window` 字段。
 
 `Notification` 是 `{ method, payload }`；`DshClient` 从 `payload["sessionId"]` 取路由键。`Frame` 是三种通知的 union：`DeltaFrame`（助手流）、`EventFrame`（`session.event` 信封：`event_type` / `data`）、`StatusFrame`（`session.status`）。各个 `from_payload()` 只做字段提取和校验，`EventFrame.data` 直接引用 payload 里的 dict，不做 JSON 二次解析或深拷贝。`_EventConverter.convert()` 用 `isinstance()` 分派；`StatusFrame` 只用于 runtime 判断 `idle`，不转成 tRPC Event。
 
@@ -1170,7 +1231,7 @@ examples/dsh_agent/
 所以需要我们自己扩展接口：
 
 ```text
-session/trpc-prompt    带 meta + contentBlocks + cwd 进来，同步返回 receipt；
+session/trpc-prompt    带 meta + contentBlocks + cwd + model? 进来，同步返回 receipt；
                        custom_persistent=False 时还带 jsonl
                        输出走通知：session.assistant.delta / session.event / session.status
 session/trpc-cancel    中断当前 session 在跑的 turn，只发信号；
@@ -1241,7 +1302,9 @@ class TrpcRequestContext {
 - `custom_persistent=False`：请求里带 `jsonl`。`jsonl` 为空时走 `ctx.agents.create({ sessionId, meta: { cwd }, agentOptions })`，由 DSH 建 header；非空时先 `backend.seed(sessionId, jsonl)`，再 `ctx.agents.resume({ resumeSessionId: sessionId, agentOptions })`。这里的 `backend` 是框架的 `trpcSessionBackend`，只在框架托管模式安装。快照 header 里的 format version 由 `trpc-session-backend` 和 `SESSION_FORMAT_VERSION` 校验。
 - `custom_persistent=True`：请求里没有 `jsonl`。用 `ctx.sessionPersistence.stat(sessionId)` 判断 session 是否存在：存在就 `ctx.agents.resume({ resumeSessionId: sessionId, agentOptions })`，不存在就 `ctx.agents.create({ sessionId, meta: { cwd }, agentOptions })`；不 seed、不 drop，receipt 只有 `messageId`。
 
-`RunSession.start()` 根据 `shouldCreate` 决定 create 还是 resume；`agentOptions` 来自 `initialize` 时的 `defaultModel`，没有默认模型时为空对象。AgentLoop 通过 `sessionPersistence.create()` / `open()` 拿到 handle：框架托管模式是内存 handle，用户自管模式由用户插件决定。拿到 agent 后订阅 `agent/assistant-stream`、调用 `agent.followup()`，然后返回 `{ messageId }`。assistant-stream 的 chunk 由 `RunSession` 过滤到当前 agent，直接写 `transport.notify('session.assistant.delta', ...)`；`session.event` / `session.status` 仍由 `TrpcJsonRpcServer` 的全局监听转发。`TrpcJsonRpcServer` 收到 `status idle` 后调 `RunSession.dispose()`，再把它从 map 里移除。
+`initialize` 的模型来源分两种：`params` 带了 `provider` / `model` 时直接使用 Python 传入的选择；没带时读取 `ctx.get('agentDefaultModel')?.currentSelection()`，使用 DSH profile 配置的默认模型。两种来源都会经过 `ctx.llm.resolveCallConfig(model)` 校验，校验通过后写入 `defaultModel`；两种来源都拿不到 `provider` / `model` 时，`initialize` 抛明确错误。
+
+`RunSession.start()` 根据 `shouldCreate` 决定 create 还是 resume；`agentOptions` 来自 `initialize` 校验后的 `defaultModel`。在 `agent.followup()` 前按 `req.model ?? defaultModel` 取本轮目标模型，和 `agent.model.current()` 比较 `provider` / `model` / `reasoningEffort`，不同时调用 `agent.model.select()`；请求省略 `model` 时也会显式切回 runtime 默认模型，不会沿用 session 里上一轮的选择。AgentLoop 通过 `sessionPersistence.create()` / `open()` 拿到 handle：框架托管模式是内存 handle，用户自管模式由用户插件决定。拿到 agent 后订阅 `agent/assistant-stream`、调用 `agent.followup()`，然后返回 `{ messageId }`。assistant-stream 的 chunk 由 `RunSession` 过滤到当前 agent，直接写 `transport.notify('session.assistant.delta', ...)`；`session.event` / `session.status` 仍由 `TrpcJsonRpcServer` 的全局监听转发。`TrpcJsonRpcServer` 收到 `status idle` 后调 `RunSession.dispose()`，再把它从 map 里移除。
 
 `trpc-jsonrpc-server` 不再硬依赖 `trpcSessionBackend`：`inject` 里去掉它，构造时用 `ctx.get('trpcSessionBackend')` 读取，没有就按用户自管路径处理；`trpcRequestContext` 仍然必需。`session/trpc-jsonl` 只在 `trpcSessionBackend` 存在时可用，用户自管模式调用会返回明确错误。
 
@@ -1261,6 +1324,8 @@ interface TrpcPromptParams {
   jsonl?: string
   cwd?: string
   meta: Record<string, unknown>
+  /** 可选的每轮 provider/model 选择；省略时使用 initialize 选择的默认模型 */
+  model?: { provider: string; model: string; reasoningEffort?: string }
 }
 
 interface TrpcPromptResult {
@@ -1354,7 +1419,7 @@ agent-loop.resume()
 
 否则两个 `SessionPersistence` provider 会冲突。`custom_persistent=True` 时不生成这段 patch，`session-persistence-jsonl`（或用户自己的 persistence 插件）保持 profile 里的原样。
 
-> 0.2.1 的 runtime 只对 **profile 目录下** 的插件文件解析 `@deepseek-ai/*` 内置包；放在仓库目录里的 `file://` 插件会报 `ERR_MODULE_NOT_FOUND`。所以 `DSHRuntime.init()` 会把框架插件复制到 `<profile_dir>/.trpc-agent-XXXX/plugins/`，patch 也写在这个临时目录，`destroy()` 时删掉。用户 profile 不改。`custom_persistent=False` 复制三个 `.mjs`；`True` 只复制 `trpc-request-context.mjs` 和 `trpc-jsonrpc-server.mjs`。
+> 0.2.1 的 runtime 只对 **profile 目录下** 的插件文件解析 `@deepseek-ai/*` 内置包；放在仓库目录里的 `file://` 插件会报 `ERR_MODULE_NOT_FOUND`。所以 `DSHRuntime.init()` 会把框架插件复制到 `<profile_dir>/.trpc-agent-XXXX/plugins/`，patch 也写在这个临时目录，`destroy()` 时删掉。用户 profile 不改。`custom_persistent=False` 复制 `trpc-session-backend.mjs` 和公共插件；`True` 只复制公共插件（`trpc-request-context.mjs`、`trpc-jsonrpc-server.mjs`）。
 
 **一轮的生命周期。**
 

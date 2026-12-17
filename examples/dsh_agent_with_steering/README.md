@@ -39,7 +39,7 @@ dsh_agent (DSHAgent)
 ├── DSHConfig
 │   ├── profile: custom
 │   ├── dsh_home: dsh-home
-│   └── model: DSHModel(provider=openai, base_url=..., model=..., api_key=...)
+│   └── model: DSHModelProvider(provider=openai, api=OPENAI_COMPLETIONS, base_url=..., models=[...], api_key=...)
 ├── DSHRuntime
 │   ├── trpc-jsonrpc-server      session/trpc-prompt | session/trpc-cancel | session/trpc-steer | session/trpc-jsonl
 │   ├── trpc-session-backend
@@ -54,7 +54,7 @@ dsh-home/profiles/custom
 关键文件：
 
 - [examples/dsh_agent_with_steering/agent/agent.py](./agent/agent.py)：构建 `DSHAgent`、按用户设置 workspace
-- [examples/dsh_agent_with_steering/agent/config.py](./agent/config.py)：环境变量读取，构造 `DSHConfig` / `DSHModel`
+- [examples/dsh_agent_with_steering/agent/config.py](./agent/config.py)：环境变量读取，构造 `DSHConfig` / `DSHModelProvider` / `DSHModel`
 - [examples/dsh_agent_with_steering/dsh-home/profiles/custom/plugins/weather-tool.mjs](./dsh-home/profiles/custom/plugins/weather-tool.mjs)：`get_weather_report` 工具，返回的天气数据和其他 steering 示例一致
 - [examples/dsh_agent_with_steering/dsh-home/profiles/custom/cordis.patch.yml](./dsh-home/profiles/custom/cordis.patch.yml)：把 `weather-tool` 插进 profile
 - [examples/dsh_agent_with_steering/run_agent.py](./run_agent.py)：发送 steering，校验 Beijing → Shanghai 的工具调用顺序

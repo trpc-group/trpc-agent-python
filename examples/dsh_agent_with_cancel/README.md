@@ -18,7 +18,7 @@ dsh_agent (DSHAgent)
 ├── DSHConfig
 │   ├── profile: custom
 │   ├── dsh_home: dsh-home
-│   └── model: DSHModel(provider=openai, base_url=..., model=..., api_key=...)
+│   └── model: DSHModelProvider(provider=openai, api=OPENAI_COMPLETIONS, base_url=..., models=[...], api_key=...)
 ├── DSHRuntime
 │   ├── trpc-jsonrpc-server      session/trpc-prompt | session/trpc-cancel | session/trpc-jsonl
 │   ├── trpc-session-backend
@@ -33,7 +33,7 @@ dsh-home/profiles/custom
 关键文件：
 
 - [examples/dsh_agent_with_cancel/agent/agent.py](./agent/agent.py)：构建 `DSHAgent`、按用户设置 workspace
-- [examples/dsh_agent_with_cancel/agent/config.py](./agent/config.py)：环境变量读取，构造 `DSHConfig` / `DSHModel`
+- [examples/dsh_agent_with_cancel/agent/config.py](./agent/config.py)：环境变量读取，构造 `DSHConfig` / `DSHModelProvider` / `DSHModel`
 - [examples/dsh_agent_with_cancel/run_agent.py](./run_agent.py)：测试入口，依次跑三个场景
 - [examples/dsh_agent_with_cancel/dsh-home/profiles/custom](./dsh-home/profiles/custom)：DSH profile 模板，`cordis.patch.yml` 插入 `sleep-tool`
 

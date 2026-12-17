@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import tempfile
 from collections.abc import AsyncIterator
@@ -22,7 +23,7 @@ from trpc_agent_sdk.log import logger
 
 from ._client import DshClient
 from ._config import DSHConfig
-from ._config import _MANAGED_PROVIDERS
+from ._config import DSHModel
 from ._protocol import ASSISTANT_DELTA_METHOD
 from ._protocol import DSHRunInput
 from ._protocol import DeltaFrame
@@ -44,6 +45,29 @@ _COMMON_PLUGIN_NAMES = (
 _SESSION_BACKEND_PLUGIN = "trpc-session-backend.mjs"
 
 
+def _provider_api_key_env_name(provider: str, used: set[str]) -> str:
+    """Return a unique environment variable name for one provider API key."""
+
+    segment = re.sub(r"[^A-Za-z0-9]+", "_", provider).strip("_").upper() or "PROVIDER"
+    base = f"TRPC_DSH_{segment}_API_KEY"
+    candidate = base
+    suffix = 2
+    while candidate in used:
+        candidate = f"{base}_{suffix}"
+        suffix += 1
+    used.add(candidate)
+    return candidate
+
+
+def _route_model_entry(model: DSHModel) -> dict[str, Any]:
+    """Build one ``llm-pi-ai`` route model entry from ``DSHModel``."""
+
+    entry: dict[str, Any] = {"id": model.id}
+    if model.max_tokens is not None:
+        entry["maxTokens"] = model.max_tokens
+    return entry
+
+
 class DSHRuntime:
     """Own one DSH subprocess and translate prompts into tRPC frames."""
 
@@ -63,16 +87,15 @@ class DSHRuntime:
         self.runtime_cwd = Path(dsh_conf.runtime_cwd or Path.cwd()).expanduser().resolve()
 
         env = dict(dsh_conf.env)
-        model = dsh_conf.model
-        if model is not None:
-            if model.provider in _MANAGED_PROVIDERS:
-                if model.api_key is not None:
-                    env["TRPC_DSH_API_KEY"] = model.api_key
-            elif model.provider == "deepseek-official":
-                if model.base_url is not None:
-                    env["DEEPSEEK_BASE_URL"] = model.base_url
-                if model.api_key is not None:
-                    env["DEEPSEEK_API_KEY"] = model.api_key
+        self._providers = dsh_conf.model_provider_list()
+        used_env_names: set[str] = set()
+        self._provider_key_envs: dict[str, str] = {}
+        for provider in self._providers:
+            if provider.api_key is None:
+                continue
+            env_name = _provider_api_key_env_name(provider.provider, used_env_names)
+            self._provider_key_envs[provider.provider] = env_name
+            env[env_name] = provider.api_key
         self.env = env
 
         self._client: DshClient | None = None
@@ -121,8 +144,8 @@ class DSHRuntime:
             client = DshClient(harness_config)
             await client.start()
             try:
-                model = self.dsh_conf.model
-                model_spec = model.to_spec() if model is not None else None
+                selected = self.dsh_conf.default_model()
+                model_spec = selected.to_spec() if selected is not None else None
                 await client.initialize(
                     cwd=str(self.runtime_cwd),
                     model_spec=model_spec,
@@ -271,36 +294,28 @@ class DSHRuntime:
                 shutil.rmtree(framework_dir, ignore_errors=True)
 
     def _build_model_conf(self) -> dict[str, Any] | None:
-        """Build the ``llm-pi-ai`` route for a managed provider.
+        """Build the ``llm-pi-ai`` routes for all configured model providers."""
 
-        Only ``openai``, ``openai-responses`` and ``anthropic`` are managed.
-        ``deepseek-official`` uses the base profile's native route, and any
-        other provider is expected to be registered by the user profile.
-        """
-
-        model = self.dsh_conf.model
-        if model is None:
-            return None
-        api = _MANAGED_PROVIDERS.get(model.provider)
-        if api is None:
+        if not self._providers:
             return None
 
-        base_url = model.base_url
-        if base_url is None:
-            raise ValueError(f"DSHModel.base_url is required for provider {model.provider!r}")
+        routes: dict[str, Any] = {}
+        for provider in self._providers:
+            route: dict[str, Any] = {
+                "api": provider.api.value,
+                "baseURL": provider.base_url,
+                "models": [_route_model_entry(model) for model in provider.models],
+            }
+            headers = dict(provider.headers)
+            if provider.api_key is not None:
+                route["apiKeyEnv"] = self._provider_key_envs[provider.provider]
+            if headers:
+                route["headers"] = headers
+            routes[provider.provider] = route
         return {
             "id": "llm-pi-ai",
             "config": {
-                "providers": {
-                    model.provider: {
-                        "api": api,
-                        "baseURL": base_url,
-                        "apiKeyEnv": "TRPC_DSH_API_KEY",
-                        "models": [{
-                            "id": model.model
-                        }],
-                    },
-                },
+                "providers": routes,
             },
         }
 
@@ -320,16 +335,10 @@ class DSHRuntime:
         if not custom_persistent:
             patch.append({"id": "session-persistence-jsonl", "disabled": True})
             insert.append({"id": "trpc-session-backend", "name": uri(_SESSION_BACKEND_PLUGIN)})
-        insert.extend([
-            {
-                "id": "trpc-request-context",
-                "name": uri("trpc-request-context.mjs")
-            },
-            {
-                "id": "trpc-jsonrpc-server",
-                "name": uri("trpc-jsonrpc-server.mjs")
-            },
-        ])
+        insert.extend({
+            "id": name.removesuffix(".mjs"),
+            "name": uri(name),
+        } for name in _COMMON_PLUGIN_NAMES)
         patch.append({"insert": insert})
         if model_conf is not None:
             patch.append(model_conf)

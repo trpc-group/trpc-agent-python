@@ -9,96 +9,147 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from dataclasses import field
+from enum import Enum
 from typing import Any
 
-# Providers whose ``llm-pi-ai`` route the runtime can generate. Each value is
-# the wire protocol written to the generated provider profile.
-_MANAGED_PROVIDERS = {
-    "openai": "openai-completions",
-    "openai-responses": "openai-responses",
-    "anthropic": "anthropic-messages",
-}
+
+class DSHProviderAPI(str, Enum):
+    """Wire protocol used by an ``llm-pi-ai`` provider route."""
+
+    OPENAI_COMPLETIONS = "openai-completions"
+    OPENAI_RESPONSES = "openai-responses"
+    ANTHROPIC_MESSAGES = "anthropic-messages"
+    GOOGLE_GENERATIVE_AI = "google-generative-ai"
 
 
 @dataclass(kw_only=True)
 class DSHModel:
-    """Model selection and gateway settings for one DSH runtime.
-
-    DSH owns the actual model call. This object only tells the runtime which
-    provider/model to select and how to reach the gateway; the framework does
-    not call the model itself.
+    """One model entry exposed by a :class:`DSHModelProvider` route.
 
     Example:
         >>> DSHModel(
-        ...     provider="openai",
+        ...     id="deepseek-chat",
+        ...     reasoning_effort="high",
+        ...     max_tokens=4096,
+        ... )
+    """
+
+    id: str
+    """DSH model id passed to provider/model selection, for example
+    ``deepseek-chat`` or ``claude-sonnet-4``."""
+
+    max_tokens: int | None = None
+    """Optional default output-token limit for this model.
+
+    Written to the provider route's model entry as ``maxTokens``.
+    """
+
+    reasoning_effort: str | None = None
+    """Optional reasoning effort forwarded to DSH when this model is selected."""
+
+    default: bool = False
+    """Whether this model is the default when multiple models are configured.
+
+    A single configured model is always used as the default without modifying
+    this flag.
+    """
+
+    def __post_init__(self) -> None:
+        if not self.id.strip():
+            raise ValueError("DSHModel.id must not be empty")
+        if self.max_tokens is not None and self.max_tokens <= 0:
+            raise ValueError("DSHModel.max_tokens must be positive")
+        if self.reasoning_effort is not None and not self.reasoning_effort.strip():
+            raise ValueError("DSHModel.reasoning_effort must not be empty")
+
+
+@dataclass(kw_only=True)
+class DSHModelProvider:
+    """One ``llm-pi-ai`` provider route and its model catalog.
+
+    ``provider`` is the DSH provider route key, not the wire protocol; the
+    protocol is selected by :attr:`api`.
+
+    Example:
+        >>> DSHModelProvider(
+        ...     provider="team-gateway",
+        ...     api=DSHProviderAPI.OPENAI_COMPLETIONS,
         ...     base_url="https://gateway.example/v1",
-        ...     model="deepseek-chat",
-        ...     api_key=os.environ["GATEWAY_API_KEY"],
+        ...     models=[DSHModel(id="deepseek-chat")],
         ... )
     """
 
     provider: str
-    """DSH provider id.
+    """DSH provider route key used by ``providers`` and model selection."""
 
-    ``openai``, ``openai-responses`` and ``anthropic`` are managed providers:
-    the runtime generates an ``llm-pi-ai`` route for them. ``deepseek-official``
-    uses the base profile's native route. Any other id must already be
-    configured in the user's DSH profile.
-    """
+    api: DSHProviderAPI
+    """Wire protocol written to the generated route's ``api`` field."""
 
-    base_url: str | None = None
-    """Gateway endpoint.
+    base_url: str
+    """Gateway endpoint written to the generated route's ``baseURL``."""
 
-    Required for managed providers; the runtime writes it to the generated
-    route's ``baseURL``. For ``deepseek-official`` it is exported as
-    ``DEEPSEEK_BASE_URL`` and may be omitted to use the default endpoint.
-    Ignored for profile-managed providers.
-    """
-
-    model: str
-    """Model id passed to DSH, for example ``deepseek-chat`` or
-    ``claude-sonnet-4``."""
+    models: list[DSHModel]
+    """Models served by this provider route."""
 
     api_key: str | None = field(default=None, repr=False)
-    """Gateway credential.
+    """Optional deployment-level credential for this provider route.
 
-    For managed providers the runtime exports it as ``TRPC_DSH_API_KEY`` and
-    the generated route references that name. For ``deepseek-official`` it is
-    exported as ``DEEPSEEK_API_KEY``. Ignored for profile-managed providers,
-    which read credentials through their own ``apiKeyEnv``. Kept out of
-    ``repr``.
+    The runtime exports it through a per-provider environment variable and
+    references that variable as ``apiKeyEnv``. Kept out of ``repr``.
     """
 
-    max_tokens: int | None = None
-    """Optional output-token limit forwarded to DSH as ``maxTokens``."""
+    headers: dict[str, str] = field(default_factory=dict)
+    """Optional static request headers written to the provider route.
 
-    reasoning_effort: str | None = None
-    """Optional reasoning effort forwarded to DSH as ``reasoningEffort``."""
+    Do not put credentials here; use :attr:`api_key` instead.
+    """
 
     def __post_init__(self) -> None:
         if not self.provider.strip():
-            raise ValueError("DSHModel.provider must not be empty")
-        if not self.model.strip():
-            raise ValueError("DSHModel.model must not be empty")
-        if self.base_url is not None and not self.base_url.strip():
-            raise ValueError("DSHModel.base_url must not be empty")
-        if self.provider in _MANAGED_PROVIDERS and self.base_url is None:
-            raise ValueError(f"DSHModel.base_url is required for provider {self.provider!r}")
+            raise ValueError("DSHModelProvider.provider must not be empty")
+        try:
+            self.api = DSHProviderAPI(self.api)
+        except (TypeError, ValueError) as exc:
+            valid = ", ".join(item.value for item in DSHProviderAPI)
+            raise ValueError(f"DSHModelProvider.api must be one of: {valid}") from exc
+        if not self.base_url.strip():
+            raise ValueError("DSHModelProvider.base_url must not be empty")
+        if not self.models:
+            raise ValueError("DSHModelProvider.models must not be empty")
+        seen_models: set[str] = set()
+        for model in self.models:
+            if model.id in seen_models:
+                raise ValueError(f"DSHModelProvider {self.provider!r} has duplicate model {model.id!r}")
+            seen_models.add(model.id)
         if self.api_key is not None and not self.api_key.strip():
-            raise ValueError("DSHModel.api_key must not be empty")
+            raise ValueError("DSHModelProvider.api_key must not be empty")
+
+
+@dataclass
+class DSHRunModel:
+    """One concrete provider/model selection passed to DSH."""
+
+    provider: str
+    model: str
+    reasoning_effort: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.provider.strip():
+            raise ValueError("DSHRunModel.provider must not be empty")
+        if not self.model.strip():
+            raise ValueError("DSHRunModel.model must not be empty")
         if self.reasoning_effort is not None and not self.reasoning_effort.strip():
-            raise ValueError("DSHModel.reasoning_effort must not be empty")
-        if self.max_tokens is not None and self.max_tokens <= 0:
-            raise ValueError("DSHModel.max_tokens must be positive")
+            raise ValueError("DSHRunModel.reasoning_effort must not be empty")
 
     def to_spec(self) -> dict[str, Any]:
-        """Return the model selection passed to the ``initialize`` handshake."""
+        """Return the model selection payload sent to DSH."""
 
-        spec: dict[str, Any] = {"provider": self.provider, "model": self.model}
+        spec: dict[str, Any] = {
+            "provider": self.provider,
+            "model": self.model,
+        }
         if self.reasoning_effort is not None:
             spec["reasoningEffort"] = self.reasoning_effort
-        if self.max_tokens is not None:
-            spec["maxTokens"] = self.max_tokens
         return spec
 
 
@@ -106,18 +157,18 @@ class DSHModel:
 class DSHConfig:
     """Configuration for one DSHAgent and its DSH subprocess.
 
-    The launch fields mirror the DSH SDK's ``HarnessConfig``. Model selection
-    is grouped under :attr:`model` so there is exactly one source of truth.
+    The launch fields mirror the DSH SDK's ``HarnessConfig``. Provider routes
+    and their model catalogs live under :attr:`model`.
 
     Example:
         >>> DSHConfig(
         ...     dsh_home="/data/dsh-home",
         ...     profile="custom",
-        ...     model=DSHModel(
-        ...         provider="openai",
+        ...     model=DSHModelProvider(
+        ...         provider="team-gateway",
+        ...         api=DSHProviderAPI.OPENAI_COMPLETIONS,
         ...         base_url="https://gateway.example/v1",
-        ...         model="deepseek-chat",
-        ...         api_key=os.environ["GATEWAY_API_KEY"],
+        ...         models=[DSHModel(id="deepseek-chat")],
         ...     ),
         ... )
     """
@@ -153,11 +204,17 @@ class DSHConfig:
     current directory.
     """
 
-    model: DSHModel | None = None
-    """Model selection and gateway settings.
+    model: DSHModelProvider | list[DSHModelProvider] | None = None
+    """Provider routes and model catalogs generated into ``llm-pi-ai``.
 
-    ``None`` lets the DSH profile choose its default model; no ``llm-pi-ai``
-    route is generated.
+    A single :class:`DSHModelProvider` or a non-empty list of them. ``None``
+    lets the DSH profile own the provider routes and default model, and
+    generates no ``llm-pi-ai`` route. Per-run ``DSHRunInput.model`` values
+    are not validated against a configured catalog in that mode.
+
+    Configure the provider routes and model catalog before ``DSHAgent.init()``;
+    changing them after startup is not supported because the generated DSH
+    routes are fixed when the runtime starts.
     """
 
     runtime_cwd: str | None = None
@@ -171,19 +228,10 @@ class DSHConfig:
     env: dict[str, str] = field(default_factory=dict)
     """Extra environment variables for the DSH subprocess.
 
-    The runtime starts from ``os.environ`` and applies this mapping, then
-    overrides these reserved names when :attr:`model` sets the corresponding
-    field:
-
-    ``TRPC_DSH_API_KEY``
-        ``DSHModel.api_key`` for managed providers.
-    ``DEEPSEEK_BASE_URL``
-        ``DSHModel.base_url`` for ``deepseek-official``.
-    ``DEEPSEEK_API_KEY``
-        ``DSHModel.api_key`` for ``deepseek-official``.
-
-    Other variables are passed through unchanged. Use them for proxy
-    settings and for credentials referenced by a user profile's
+    The runtime starts from ``os.environ`` and applies this mapping. Provider
+    ``api_key`` values are exported through generated, per-provider
+    environment variables. Other variables are passed through unchanged. Use
+    them for proxy settings and for credentials referenced by a user profile's
     ``apiKeyEnv``.
     """
 
@@ -210,3 +258,47 @@ class DSHConfig:
             raise ValueError("DSHConfig.dsh_home must not be empty")
         if self.profile is None or not self.profile.strip():
             raise ValueError("DSHConfig.profile must not be empty")
+        self.default_model()
+
+    def model_provider_list(self) -> list[DSHModelProvider]:
+        """Return configured providers normalized to a list."""
+
+        if self.model is None:
+            return []
+        if isinstance(self.model, DSHModelProvider):
+            return [self.model]
+        if not self.model:
+            raise ValueError("DSHConfig.model list must not be empty")
+        return list(self.model)
+
+    def _model_candidates(self) -> list[tuple[DSHModelProvider, DSHModel]]:
+        """Return provider/model pairs after validating provider route ids."""
+
+        providers = self.model_provider_list()
+        seen_providers: set[str] = set()
+        for provider in providers:
+            if provider.provider in seen_providers:
+                raise ValueError(f"duplicate DSH provider route {provider.provider!r}")
+            seen_providers.add(provider.provider)
+        return [(provider, model) for provider in providers for model in provider.models]
+
+    def default_model(self) -> DSHRunModel | None:
+        """Return the default model selection derived from configuration."""
+
+        candidates = self._model_candidates()
+        if not candidates:
+            return None
+
+        if len(candidates) == 1:
+            provider, model = candidates[0]
+        else:
+            defaults = [(provider, model) for provider, model in candidates if model.default]
+            if len(defaults) != 1:
+                raise ValueError("exactly one DSHModel must set default=True")
+            provider, model = defaults[0]
+
+        return DSHRunModel(
+            provider=provider.provider,
+            model=model.id,
+            reasoning_effort=model.reasoning_effort,
+        )

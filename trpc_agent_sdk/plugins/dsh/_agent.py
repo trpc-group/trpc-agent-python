@@ -36,6 +36,7 @@ from trpc_agent_sdk.types import FunctionResponse
 from trpc_agent_sdk.types import Part
 
 from ._config import DSHConfig
+from ._config import DSHRunModel
 from ._protocol import DSHRunInput
 from ._protocol import DeltaFrame
 from ._protocol import EventFrame
@@ -56,9 +57,10 @@ class DSHAgent(BaseAgent):
     """Run tRPC invocations through a DeepSeek Harness runtime.
 
     One ``DSHAgent`` owns one DSH subprocess. Call :meth:`init` once before the
-    first run and :meth:`destroy` when the process is no longer needed. The
-    model is configured by DSH, not by the tRPC framework; see
-    :class:`~trpc_agent_sdk.plugins.dsh.DSHConfig`.
+    first run and :meth:`destroy` when the process is no longer needed. Model
+    routes and the default selection live in
+    :class:`~trpc_agent_sdk.plugins.dsh.DSHConfig`; when
+    ``DSHConfig.model`` is ``None``, the DSH profile owns model configuration.
     """
 
     dsh_conf: DSHConfig = Field(repr=False, exclude=True)
@@ -73,10 +75,11 @@ class DSHAgent(BaseAgent):
         ...     dsh_conf=DSHConfig(
         ...         dsh_home="/data/dsh-home",
         ...         profile="custom",
-        ...         model=DSHModel(
-        ...             provider="openai",
+        ...         model=DSHModelProvider(
+        ...             provider="team-gateway",
+        ...             api=DSHProviderAPI.OPENAI_COMPLETIONS,
         ...             base_url="https://gateway.example/v1",
-        ...             model="deepseek-chat",
+        ...             models=[DSHModel(id="deepseek-chat")],
         ...         ),
         ...     ),
         ... )
@@ -102,8 +105,18 @@ class DSHAgent(BaseAgent):
     (including text / image / file blocks) and before ``session/trpc-prompt``
     is sent. Mutate ``run_input`` in place; the framework always sends the
     object it built, so returning a new ``DSHRunInput`` is not supported.
-    Typical uses are setting a per-user ``cwd``, adding a durable attachment
-    block, or replacing ``run_input.jsonl``.
+    Typical uses are setting a per-user ``cwd``, selecting per-turn
+    ``model``, adding a durable attachment block, or replacing
+    ``run_input.jsonl``.
+
+    When ``DSHConfig.model`` is configured, ``run_input.model`` is initialized
+    with the configured default ``provider`` / ``model`` but without a
+    ``reasoning_effort``; adjust its ``provider`` / ``model`` /
+    ``reasoning_effort`` fields or assign a replacement. After the callback,
+    when ``reasoning_effort`` is still ``None``, it is resolved from the
+    selected model's catalog entry. When ``DSHConfig.model`` is ``None``,
+    ``run_input.model`` starts as ``None`` and is forwarded without catalog
+    validation if set; ``None`` means using the runtime default model.
 
     ``Part.file_data`` URIs that are not base64 data URIs are skipped with a
     warning; the callback can inspect ``ctx.user_content`` and append a
@@ -298,13 +311,20 @@ class DSHAgent(BaseAgent):
             raw = ctx.session.state.get(TRPC_DSH_SESSION_KEY)
             jsonl = raw if isinstance(raw, str) else ""
 
+        default_model = self.dsh_conf.default_model()
+        if default_model is not None:
+            # Leave reasoning_effort unset until after the callback so a
+            # provider/model switch does not inherit the default model's effort.
+            default_model = DSHRunModel(provider=default_model.provider, model=default_model.model)
+        custom_data = dict(ctx.run_config.custom_data) if ctx.run_config else {}
         run_input = DSHRunInput(
             session_id=session_key(ctx.app_name, ctx.user_id, ctx.session.id),
             content_blocks=self._default_content_blocks(ctx.user_content),
             # _run_async_impl has already validated _runtime.
             cwd=str(self._runtime.runtime_cwd),
             jsonl=jsonl,
-            meta=dict(ctx.run_config.custom_data) if ctx.run_config else {},
+            meta=custom_data,
+            model=default_model,
         )
         if self.custom_dsh_input is not None:
             built = await self.custom_dsh_input(ctx, run_input)
@@ -313,6 +333,8 @@ class DSHAgent(BaseAgent):
         if self.custom_persistent and run_input.jsonl is not None:
             raise ValueError("custom_dsh_input must not set jsonl when custom_persistent=True")
         self._validate_run_input(run_input)
+        if run_input.model is not None:
+            self._resolve_reasoning_effort(run_input.model)
         return run_input
 
     def _default_content_blocks(self, content: Content | None) -> list[JsonObject]:
@@ -517,6 +539,42 @@ class DSHAgent(BaseAgent):
 
         if not isinstance(run_input.meta, dict):
             raise TypeError("DSHRunInput.meta must be a JSON object")
+
+        if run_input.model is not None:
+            if not isinstance(run_input.model, DSHRunModel):
+                raise TypeError("DSHRunInput.model must be a DSHRunModel")
+            self._validate_model_selection(run_input.model)
+
+    def _resolve_reasoning_effort(self, model: DSHRunModel) -> None:
+        """Fill the selected model's catalog reasoning_effort when unset."""
+
+        if model.reasoning_effort is not None:
+            return
+        for provider in self.dsh_conf.model_provider_list():
+            if provider.provider != model.provider:
+                continue
+            for entry in provider.models:
+                if entry.id == model.model:
+                    if entry.reasoning_effort is not None:
+                        model.reasoning_effort = entry.reasoning_effort
+                    return
+
+    def _validate_model_selection(self, model: DSHRunModel) -> None:
+        """Validate the selected provider and model id against the configured routes."""
+
+        if not model.provider.strip():
+            raise ValueError("DSHRunModel.provider must not be empty")
+        if not model.model.strip():
+            raise ValueError("DSHRunModel.model must not be empty")
+
+        providers = self.dsh_conf.model_provider_list()
+        if not providers:
+            return
+        provider = next((item for item in providers if item.provider == model.provider), None)
+        if provider is None:
+            raise ValueError(f"unknown DSH provider {model.provider!r}")
+        if not any(item.id == model.model for item in provider.models):
+            raise ValueError(f"DSH model {model.model!r} is not configured for provider {model.provider!r}")
 
 
 class _EventConverter:

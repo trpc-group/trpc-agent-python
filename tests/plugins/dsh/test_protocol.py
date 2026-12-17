@@ -5,6 +5,7 @@
 # tRPC-Agent-Python is licensed under Apache-2.0.
 
 from trpc_agent_sdk.plugins.dsh import DSHRunInput
+from trpc_agent_sdk.plugins.dsh import DSHRunModel
 from trpc_agent_sdk.plugins.dsh._protocol import TRPC_DSH_SESSION_KEY
 from trpc_agent_sdk.plugins.dsh._protocol import DeltaFrame
 from trpc_agent_sdk.plugins.dsh._protocol import EventFrame
@@ -33,6 +34,22 @@ def test_run_input_maps_directly_to_prompt_params():
         "meta": {
             "tenant": "a"
         },
+    }
+
+
+def test_run_input_maps_selected_model_to_prompt_params():
+    run_input = DSHRunInput(
+        session_id="s1",
+        content_blocks=[{
+            "type": "text",
+            "text": "hi"
+        }],
+        model=DSHRunModel(provider="team-gateway", model="pro", reasoning_effort="high"),
+    )
+    assert run_input.to_params()["model"] == {
+        "provider": "team-gateway",
+        "model": "pro",
+        "reasoningEffort": "high",
     }
 
 
