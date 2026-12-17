@@ -3,7 +3,7 @@
 - [使用文档](../docs/mkdocs/zh/bench.md)
 - [设计文档](../docs/design/01-bench-design.md)
 
-当前压测目标：`LlmAgent`。
+当前压测目标：`LlmAgent`、`DSHAgent`。
 
 ## LlmAgent
 
@@ -123,3 +123,72 @@ python -m trpc_agent_bench.run_bench \
 - 每个 run 在 `register_run()` 后启动一个 poller，按 `poll_interval` 发一次 `sync`；Agent checkpoint 上的 `ctx.raise_if_cancelled()` / `consume_steering()` 不再发 RPC。跨 worker 的 cancel / steering 延迟上限是一个 `poll_interval`，本进程内发送是即时的。
 - Unix Socket 压力测试下，c8 / c16 / c32 相对 c1 分别约为 7.4~7.7 倍、14.3~16.0 倍、28.5~32.3 倍，和 Base 一样随并发近似线性增长。c32 时 `turn10` 为 9962.37 ms，Base 是 9519.07 ms，高并发下控制面开销相对单进程 mock server 的排队时间占比很小。
 - Unix Socket 的 c1 内存与 Base 同量级（`turn1` 357.9 KiB 对 341.4 KiB，`loop10` 588.6 KiB 对 572.3 KiB）；每个 run 的连接和 poller 在 run 结束后释放。并发下内存随活跃 session 数增长，`turn10` c32 约 13.8 MiB，`turn1` c32 约 3.3 MiB。
+
+
+## DSHAgent
+
+DSH 的模型请求走 Python → `DSHRuntime`（JSON-RPC）→ DSH Node runtime → mock server 链路。`bench/dsh/base.py` 每个 benchmark 进程启动一个 DSH Node runtime，每次 `handle.run_turn()` 新建一个 `Runner`；`DSHAgent.init()` 在 `handle()` 中完成，不计入 `turnN` / `loopN` 计时。`loopN` / `tools` / `tools_parallel` 的 `add_numbers` 由 DSH profile 插件 `bench/dsh/profile/plugins/bench-tool.mjs` 提供。DSH 注入的 runtime context、skill 列表和 time reminder 是带 `<system-reminder>` 的 `role: user` 消息，mock server 在计算 turn/step 时会忽略它们。
+
+表中 `memory` 是 Python 侧 `tracemalloc` 峰值，不包含 DSH Node 子进程的 RSS。
+
+### Base
+
+#### 直接测试
+
+在 `bench/` 目录下执行：
+
+```bash
+python -m trpc_agent_bench.run_bench \
+  --targets dsh.base \
+  --benchmarks turn1,turn5,turn10,loop1,loop5,loop10,tools,tools_parallel \
+  --iterations 10 \
+  --results-dir results/dsh_direct
+```
+
+环境：16 vCPU，Python 3.12.13，mock 无额外延迟，`--iterations 10`。
+
+| benchmark | p50 | p95 | memory |
+|---|---|---|---|
+| `turn1` | 29.90 ms | 36.44 ms | 275.6 KiB |
+| `turn5` | 145.24 ms | 159.29 ms | 1518.2 KiB |
+| `turn10` | 343.76 ms | 385.29 ms | 4377.1 KiB |
+| `loop1` | 29.68 ms | 36.59 ms | 289.8 KiB |
+| `loop5` | 75.39 ms | 86.07 ms | 343.8 KiB |
+| `loop10` | 127.69 ms | 143.18 ms | 446.3 KiB |
+| `tools` | 36.66 ms | 39.18 ms | 275.6 KiB |
+| `tools_parallel` | 40.88 ms | 46.88 ms | 295.0 KiB |
+
+#### 压力测试
+
+在 `bench/` 目录下执行：
+
+```bash
+python -m trpc_agent_bench.run_bench \
+  --targets dsh.base \
+  --benchmarks turn1,turn5,turn10,loop1,loop5,loop10 \
+  --concurrency 1,8,16,32 \
+  --iterations 10 \
+  --results-dir results/dsh_stress
+```
+
+环境：16 vCPU，Python 3.12.13，mock 无额外延迟，`--iterations 10`。
+
+| benchmark | c1 p50 | c8 p50 | c16 p50 | c32 p50 |
+|---|---|---|---|---|
+| `turn1` | 30.54 ms | 149.97 ms | 287.81 ms | 552.07 ms |
+| `turn5` | 141.04 ms | 807.71 ms | 1583.52 ms | 3175.87 ms |
+| `turn10` | 332.17 ms | 1862.87 ms | 3728.48 ms | 7452.09 ms |
+| `loop1` | 29.36 ms | 146.35 ms | 305.03 ms | 577.96 ms |
+| `loop5` | 75.94 ms | 398.14 ms | 733.42 ms | 1476.18 ms |
+| `loop10` | 126.18 ms | 732.97 ms | 1312.40 ms | 2571.53 ms |
+
+直接测试和压力测试是两次独立运行，两张表的 c1 数字会有少量抖动，但 benchmark 行和口径保持一致。
+
+#### 结论
+
+- `turnN` 的耗时随 user turn 数近似线性增长：`turn5` 是 `turn1` 的 4.86 倍，`turn10` 是 11.50 倍。每个 user turn 都要走一次 Python `Runner` → DSH prompt → JSON-RPC 往返和 session JSONL 同步，固定成本较高。
+- `loopN` 的耗时由一次 prompt 的固定开销加上每次 LLM 调用的增量组成：`loop5` 是 `loop1` 的 2.54 倍，`loop10` 是 4.30 倍；扣除 `loop1` 后，每增加一次 LLM 调用（含 tool round）约增加 11 ms。同样的 10 次 LLM 调用下，`loop10` 耗时约为 `turn10` 的 37%，说明多轮 session 的主要成本来自每个 turn 的 DSH prompt / session 同步，而不是单次 LLM 请求本身。
+- `tools` 只比 `loop1` 高 6.98 ms，对应一次 `add_numbers` tool call 加一次后续 LLM 调用；`tools_parallel` 一次返回 3 个 tool call，比 `tools` 只高 4.22 ms，并行工具调用没有线性放大。
+- 内存随会话长度增长：`turn1` 约 275.6 KiB，`turn10` 约 4377.1 KiB；`loop1` 约 289.8 KiB，`loop10` 约 446.3 KiB。这里只统计 Python 侧对象（包括保存在 `Session.state` 里的 DSH session JSONL），DSH Node 进程内存不在 `memory` 列中。
+- 压力测试下，单 session 耗时随并发近似线性增长：c32 时 `turn1` 是 c1 的 18.1 倍，`turn10` 是 22.4 倍，`loop10` 是 20.4 倍；整体吞吐约为 c1 的 1.4~1.8 倍。所有 session 共享同一个 DSH Node runtime 和单进程 mock server，请求主要在 DSH runtime / mock 侧排队，这组数据反映的是单 DSH runtime + 单 mock server 的整体吞吐，不是多 runtime 的水平扩展性。
+- 并发下 `turnN` 与 `loopN` 的相对关系保持一致：c32 时 `turn10` 7452.09 ms，`loop10` 2571.53 ms，仍然主要由每个 turn 的固定同步成本和 LLM 调用次数决定。并发内存随活跃 session 数增长，`turn10` c32 约 112.1 MiB，`loop10` c32 约 7.5 MiB，同样只包含 Python 侧统计。
