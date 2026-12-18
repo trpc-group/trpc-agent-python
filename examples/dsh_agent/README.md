@@ -78,31 +78,9 @@ dsh_agent (DSHAgent)
 ## 环境要求
 
 - Python3.10+，推荐 Python3.12
-- 项目根目录的 `venv` 已安装项目依赖和 DSH SDK：
+- 项目根目录的 `venv` 已安装项目依赖和 DSH SDK，如下所示：
 
 ```bash
-python3 -c "from deepseek_harness import HarnessClient"
-```
-
-如果缺少 DSH SDK：
-
-```bash
-pip install "deepseek-harness-sdk>=0.2.1rc2"
-```
-
-或者直接安装 dsh extra：
-
-```bash
-pip install -e ".[dsh]"
-```
-
-## 构建步骤
-
-```bash
-git clone https://github.com/trpc-group/trpc-agent-python.git
-cd trpc-agent-python
-python3 -m venv venv
-source venv/bin/activate
 pip install -e ".[dsh]"
 ```
 
@@ -176,4 +154,5 @@ done
 - 需要把 DSH 作为 Agent runtime，并复用 DSH 的 tools / skills / profile：适合使用本示例
 - 需要框架托管会话 JSONL、按用户隔离 workspace：适合使用本示例
 - 需要验证标准 `LlmAgent` 的工具调用与提示词注入：建议使用 `examples/llmagent`
+- 需要按用户或按请求自定义 API key（`DSHRunModel.api_key`）：见 `examples/dsh_agent_with_custom`
 - 需要运行时切换模型或自定义 provider：当前示例不覆盖，后续单独补充插件示例

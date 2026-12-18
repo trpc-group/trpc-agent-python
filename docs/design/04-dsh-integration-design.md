@@ -278,7 +278,7 @@ agent = DSHAgent(
 | `api` | `DSHProviderAPI` 枚举：`openai-completions` / `openai-responses` / `anthropic-messages` / `google-generative-ai` |
 | `base_url` | 网关地址，写进 route 的 `baseURL` |
 | `models` | 该 provider 下的 `DSHModel` 列表，至少一个 |
-| `api_key` | 可选的部署级默认凭据；每个 provider 使用独立 env 变量，不出现在 `repr` |
+| `api_key` | 可选的部署级默认凭据；每个 provider 使用独立 env 变量，不出现在 `repr`；每轮 `DSHRunModel.api_key` 会覆盖它 |
 | `headers` | 可选的静态请求头；不要把凭据放这里，使用 `api_key` |
 
 `DSHModel` 的字段：
@@ -400,7 +400,7 @@ agent = DSHAgent(
 | `cwd` | 新会话的工作目录 | 按 user / 租户隔离 workspace；只对首轮生效 |
 | `jsonl` | 会话快照 | `custom_persistent=False` 时默认已从 state 填好；首轮是空字符串，后续轮是上一轮快照，业务要接管时直接赋值。快照 header 里带 DSH session format version，JS 后端会拿它和 `SESSION_FORMAT_VERSION` 校验。`custom_persistent=True` 时始终是 `None`，不允许赋值 |
 | `meta` | 透传给业务插件的元数据 | 业务对象先 `json.dumps` 成字符串，JS 插件里 `JSON.parse` |
-| `model` | 本轮的 `DSHRunModel(provider, model, reasoning_effort)` | 配置了 `DSHConfig.model` 时默认填好默认模型的 `provider` / `model`，`reasoning_effort` 在回调后按最终选中模型的目录条目解析；`DSHConfig.model=None` 时默认为 `None`；可以修改 `run_input.model.provider` / `model` / `reasoning_effort`，或整体替换成新的 `DSHRunModel`。值为 `None` 表示本轮使用 runtime 默认模型（配置的默认模型或 profile 的 `agent-default-model`），不会沿用上一轮 session 里切过的模型 |
+| `model` | 本轮的 `DSHRunModel(provider, model, reasoning_effort, api_key)` | 配置了 `DSHConfig.model` 时默认填好默认模型的 `provider` / `model`，`reasoning_effort` 在回调后按最终选中模型的目录条目解析；`DSHConfig.model=None` 时默认为 `None`；可以修改 `run_input.model.provider` / `model` / `reasoning_effort` / `api_key`，或整体替换成新的 `DSHRunModel`。值为 `None` 表示本轮使用 runtime 默认模型（配置的默认模型或 profile 的 `agent-default-model`），不会沿用上一轮 session 里切过的模型；每轮 `api_key` 需要配置 `DSHConfig.model` |
 
 框架会自动处理 `Content` 里的内容，用户通常只需要关心哪些 part 能直接用：
 
@@ -590,7 +590,7 @@ trpc_agent_sdk/
 | `DSHModelProvider` | 一条 provider route：route key、协议枚举、网关、模型列表、默认凭据 |
 | `DSHModel` | provider 下的一个模型条目：`id` / `max_tokens` / `reasoning_effort` / `default` |
 | `DSHProviderAPI` | `llm-pi-ai` 协议枚举 |
-| `DSHRunModel` | 每轮传给 DSH 的 `provider` / `model` / `reasoning_effort` 选择 |
+| `DSHRunModel` | 每轮传给 DSH 的 `provider` / `model` / `reasoning_effort` 选择，可选 `api_key` 覆盖本轮认证凭据 |
 | `DSHRunInput` | 每轮 `session/trpc-prompt` 的请求对象，`custom_dsh_input` 的入参 |
 
 `DSHRuntime`、`DshClient`、`Frame` 都是内部实现，不放进 `__all__`。`TRPC_DSH_SESSION_KEY` 只是
@@ -1046,6 +1046,7 @@ class DSHRunModel:
     provider: str
     model: str
     reasoning_effort: str | None = None
+    api_key: str | None = field(default=None, repr=False)
 
 @dataclass(kw_only=True)
 class DSHModelProvider:
@@ -1198,11 +1199,52 @@ examples/dsh_agent/
 `DSHRuntime.init()` 负责发 `initialize`。模型来自 `DSHConfig.model` 解析出的默认 provider/model：
 
 - `DSHModelProvider` 或列表中的每一项生成一条 `llm-pi-ai` route：`provider` 是 route key，`api` 是协议，`base_url` 写 `baseURL`，`models` 写模型目录（`max_tokens` 写该模型的 `maxTokens`）。
-- provider 设置了 `api_key` 时，框架注入独立的 `TRPC_DSH_<PROVIDER>_API_KEY` 环境变量，并在 route 里用 `apiKeyEnv` 引用。
+- 每条生成的 route 都注入独立的 `TRPC_DSH_<PROVIDER>_API_KEY` 环境变量，并在 route 里用 `apiKeyEnv` 引用。provider 设置了 `api_key` 时导出真实值；没有设置时导出非空占位值 `unused`（不读取 `DSHConfig.env` 里的同名变量）。占位值用于通过 DSH 的凭据解析和协议预检查（例如 pi-ai 的 `google-generative-ai` 要求 `options.apiKey` 非空）；每轮 `DSHRunModel.api_key` 会通过协议对应的 auth header 覆盖它，未提供每轮 key 时请求会带着占位值在网关侧认证失败。
+- 框架把 `{provider route key: api}` 通过插件配置 `providerApis` 传给 `trpc-jsonrpc-server`，供每轮 `api_key` 选择认证 header；`DSHConfig.model=None` 时映射为空，profile-managed 模式不支持每轮 `api_key`。
 - `DSHConfig.model=None` 时不生成 patch，由 DSH profile 决定 route 和默认模型。此时 `initialize` 不带 provider/model，`trpc-jsonrpc-server` 会从 `ctx.get('agentDefaultModel')?.currentSelection()` 读取 profile 的默认选择并校验后使用；如果 profile 没有 `agentDefaultModel` 或 selection 为空，`initialize` 抛明确错误。用户自己配 profile 时，`llm-pi-ai` provider 和 `agent-default-model` 都需要配好，否则模型调用失败由用户配置负责。
 - `DSHConfig.model` 有配置时，`initialize` 由 Python 序列化 `default_model()` 得到 `provider` / `model` / `reasoningEffort` 传给 server，`DSHRunInput.model` 按配置的 provider/model 目录校验；`DSHConfig.model=None` 时框架不校验 `DSHRunInput.model`，由 DSH 侧处理。
 
-`DSHRunModel.to_spec()` 生成 `initialize` 和每轮 `session/trpc-prompt` 使用的 `provider` / `model` / `reasoningEffort`；`base_url` / `api_key` / `apiKeyEnv` 不通过 JSON-RPC 传。`_prepare_run` 初始化 `DSHRunInput.model` 时只填默认模型的 `provider` / `model`，不预填默认模型的 `reasoning_effort`（`DSHConfig.model=None` 时为 `None`）；每轮 `custom_dsh_input` 可以直接改它的 `provider` / `model` / `reasoning_effort` 字段或整体替换成新的 `DSHRunModel`。回调结束后、校验通过后，如果 `reasoning_effort` 仍为 `None`，框架按最终选中的 `provider/model` 从模型目录解析对应 `DSHModel.reasoning_effort`；回调显式设置的非空值优先，目标模型没有配置时省略 `reasoningEffort`。这样只修改 `provider` / `model` 不会错误继承默认模型的 effort。`run_input.model=None` 时 `to_params()` 省略 `model` 字段，`trpc-jsonrpc-server` 会按 runtime 默认模型执行本轮选择；要沿用上一轮模型需要显式传入同一个 `DSHRunModel`。
+`DSHRunModel.to_spec()` 生成 `initialize` 和每轮 `session/trpc-prompt` 使用的 `provider` / `model` / `reasoningEffort`；每轮 `api_key` 非空时额外生成 `apiKey`，`base_url` / provider `api_key` / `apiKeyEnv` 不通过 JSON-RPC 传。`_prepare_run` 初始化 `DSHRunInput.model` 时只填默认模型的 `provider` / `model`，不预填默认模型的 `reasoning_effort`（`DSHConfig.model=None` 时为 `None`）；每轮 `custom_dsh_input` 可以直接改它的 `provider` / `model` / `reasoning_effort` / `api_key` 字段或整体替换成新的 `DSHRunModel`。回调结束后、校验通过后，如果 `reasoning_effort` 仍为 `None`，框架按最终选中的 `provider/model` 从模型目录解析对应 `DSHModel.reasoning_effort`；回调显式设置的非空值优先，目标模型没有配置时省略 `reasoningEffort`。这样只修改 `provider` / `model` 不会错误继承默认模型的 effort。`run_input.model=None` 时 `to_params()` 省略 `model` 字段，`trpc-jsonrpc-server` 会按 runtime 默认模型执行本轮选择；要沿用上一轮模型需要显式传入同一个 `DSHRunModel`。
+
+**每轮 API key（per-turn `api_key`）。**
+
+`DSHRunModel.api_key` 用于每个用户或每次 invocation 使用不同凭据的场景，覆盖 provider route 的静态 `api_key` 或 `headers` 里的认证头。Python 侧只负责把 key 放进本轮 `session/trpc-prompt` 的 `model.apiKey`；auth header 由 `trpc-jsonrpc-server` 在 DSH 发起 pi-ai 请求时构造，路由和协议来自 `providerApis` 插件配置。
+
+```text
+custom_dsh_input
+  run_input.model.api_key = user_api_key
+        │
+        ▼
+DSHRunModel.to_spec() → { provider, model, reasoningEffort?, apiKey }
+        │  JSON-RPC session/trpc-prompt
+        ▼
+trpc-jsonrpc-server.prompt()
+  _prepareModel()
+    ├─ 取出 apiKey → perTurnApiKeys[sessionId]
+    └─ 从 model 里去掉 apiKey → req.model
+        │
+        ├─ agent.model.select(req.model)     # 不带 apiKey
+        ├─ agent.followup(message)
+        │
+        ▼
+llm-pi-ai 发起推理请求
+  llm-pi-ai/request-headers(request, headers, next)
+    ├─ 按 request.sessionId 查 perTurnApiKeys
+    ├─ provider 匹配才注入，不匹配不覆盖
+    ├─ openai-completions / openai-responses → Authorization: Bearer <key>
+    ├─ anthropic-messages                     → x-api-key: <key>
+    └─ google-generative-ai                   → x-goog-api-key: <key>
+        │
+        ▼
+provider 网关
+        │
+  turn 结束 / dispose() → 删除 perTurnApiKeys[sessionId]
+```
+
+- `apiKey` 只在 `session/trpc-prompt` 请求里传输，进入 server 后保存在内存的 `sessionId -> {provider, api, apiKey}` map 中；调用 `agent.model.select()` 前会从 selection 里移除，因此不会进入 DSH session JSONL、`meta`、`trpcRequestContext` 或日志。
+- 每轮 key 只注入 provider 匹配的推理请求；同 session 的辅助调用只要 `request.sessionId` 和 provider 匹配也会使用这个 key。`RunSession.dispose()` 删除对应 map 项，错误路径同样清理。
+- `DSHConfig.model=None` 时 Python 不知道 profile 里 route 的协议，`providerApis` 为空；带 `apiKey` 的 prompt 会被 server 以明确错误拒绝，profile-managed 模式仍可使用不带 `apiKey` 的请求。
+- 所有协议在 provider 没有静态 `api_key` 时都使用 route 的 `apiKeyEnv` 占位值 `unused`，`llm-pi-ai/request-headers` 写入的 auth header 会覆盖它；`google-generative-ai` 的 `options.apiKey` 预检查也由一个非空值通过。`@google/genai` 的 `addKeyHeader()` 发现已有 `x-goog-api-key` 后不会再追加占位值。
 
 模型切换时的上下文窗口检查、历史压缩和溢出恢复由 DSH 负责：DSH base profile 默认启用 `compaction-basic`（`auto=true`），在 `agent/request` 上发现请求模型变化时，会在提交新请求 header 前按目标模型的 `contextWindow` / `maxTokens` 和 compaction 策略检查上下文压力；超过阈值会先对历史做 prune / summarize，降到阈值以下才继续，压缩失败会抛 `MODEL_SWITCH_COMPACTION_FAILED` 并保留旧请求模型。请求如果仍触发上下文溢出，`agent/request-error` 会对 `CONTEXT_WINDOW_EXCEEDED` 执行 overflow recovery 并重试。容量来自 `llm-pi-ai` 模型目录（自定义 route 未显式声明时使用 pi-ai 默认容量）；Python 侧只透传本轮模型选择，不做 token 预估、历史截断或压缩，也不单独提供 `context_window` 字段。
 
@@ -1261,7 +1303,7 @@ DSHAgent 走 `session/trpc-prompt` / `session/trpc-cancel` / `session/trpc-steer
 `trpc-jsonrpc-server` 插件入口只暴露 `apply(ctx)`，内部类负责分发、run 生命周期和 delta 写出：
 
 ```ts
-export function apply(ctx: Context): void
+export function apply(ctx: Context, config?: { providerApis?: Record<string, string> }): void
 
 class TrpcJsonRpcServer {
   handleRequest('session/trpc-prompt', params): Promise<{ messageId: string }>
@@ -1308,6 +1350,8 @@ class TrpcRequestContext {
 
 `trpc-jsonrpc-server` 不再硬依赖 `trpcSessionBackend`：`inject` 里去掉它，构造时用 `ctx.get('trpcSessionBackend')` 读取，没有就按用户自管路径处理；`trpcRequestContext` 仍然必需。`session/trpc-jsonl` 只在 `trpcSessionBackend` 存在时可用，用户自管模式调用会返回明确错误。
 
+`trpc-jsonrpc-server` 还监听 `llm-pi-ai/request-headers`：prompt 的 `model.apiKey` 由 `_prepareModel()` 校验后存入 `perTurnApiKeys`，并从传给 `agent.model.select()` 的 selection 里剥离；hook 按 `request.sessionId` 和 `request.provider` 找到对应记录，用插件配置 `providerApis` 选协议并设置 auth header。`RunSession.dispose()` 清理记录，`shutdown()` 最后再清空 map。
+
 `RunSession` 开始时把 `{ sessionId, meta }` 写进 `TrpcRequestContext`，结束时清掉；业务工具和 policy 插件通过 `ctx.get('trpcRequestContext')` 按 `sessionId` 读取。`TrpcRequestContext` 单独做成插件，工具只依赖这个 service，不依赖 `trpc-jsonrpc-server`。
 
 `session/trpc-cancel` 只做一件事：从 `runs` 里取出这一轮的 `RunSession`，调 `agent.cancel({ kind: 'user' })`，同步回 `{ accepted: true }`。`runs` 里没有这个 session，或者 `start()` 还没跑完（`run.started` 为 false），就回 `{ accepted: false }`，不抛错，调用方按幂等处理。Python 侧只在收到第一个 frame 之后才发 cancel，那时 `run.started` 必然已经是 true。取消后的 settle、`turn/end aborted` 和快照语义见上一节的「取消」。
@@ -1325,7 +1369,7 @@ interface TrpcPromptParams {
   cwd?: string
   meta: Record<string, unknown>
   /** 可选的每轮 provider/model 选择；省略时使用 initialize 选择的默认模型 */
-  model?: { provider: string; model: string; reasoningEffort?: string }
+  model?: { provider: string; model: string; reasoningEffort?: string; apiKey?: string }
 }
 
 interface TrpcPromptResult {

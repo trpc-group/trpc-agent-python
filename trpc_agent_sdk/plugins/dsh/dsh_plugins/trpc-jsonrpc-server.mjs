@@ -7,7 +7,7 @@
  *   initialize            { cwd, provider?, model?,
  *                           reasoningEffort?, maxTokens? } -> { serverInfo }
  *   session/trpc-prompt   { sessionId, contentBlocks, cwd?, meta, jsonl?,
- *                           model?: { provider, model, reasoningEffort? } }
+ *                           model?: { provider, model, reasoningEffort?, apiKey? } }
  *                                                       -> { messageId }
  *   session/trpc-cancel   { sessionId }                 -> { accepted }
  *   session/trpc-steer    { sessionId, contentBlocks }  -> { accepted }
@@ -17,7 +17,11 @@
  * Per-turn `model` is applied through `agent.model.select()` before
  * `agent.followup()`. When `model` is omitted, the runtime default model
  * selected during `initialize` is applied instead of keeping a previous
- * session selection.
+ * session selection. If `model` also carries `apiKey`, the server keeps the
+ * key in a private per-session map, strips it before `select()`, and
+ * contributes the protocol-specific auth header in `llm-pi-ai/request-headers`
+ * for calls whose session id and provider match the active turn. The key is
+ * never written to the DSH session, metadata, or logs.
  *
  * When `jsonl` is present, the framework manages the session snapshot: an
  * empty `jsonl` means this is the first turn, so the server creates the
@@ -51,6 +55,7 @@
 
 import { resolve } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import Schema from '@deepseek-ai/schemastery'
 import { admitEncodedFile, admitEncodedImages } from '@deepseek-ai/dsh-attachment'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -64,6 +69,18 @@ export const inject = [
   'sessionPersistence',
   'trpcRequestContext',
 ]
+
+/** provider route key -> pi-ai protocol, configured by the Python runtime. */
+export const Config = Schema.object({
+  providerApis: Schema.dict(Schema.string()).default({}),
+})
+
+const AUTH_HEADERS = Object.freeze({
+  'openai-completions': { name: 'Authorization', prefix: 'Bearer ' },
+  'openai-responses': { name: 'Authorization', prefix: 'Bearer ' },
+  'anthropic-messages': { name: 'x-api-key', prefix: '' },
+  'google-generative-ai': { name: 'x-goog-api-key', prefix: '' },
+})
 
 /** One active prompt turn. */
 class RunSession {
@@ -130,6 +147,13 @@ class RunSession {
 
     this.server.agentRuns.set(this.agent, this)
     this.server.requestContext.set({ sessionId: this.req.sessionId, meta: this.req.meta ?? {} })
+    if (this.req.perTurnKey !== undefined) {
+      this.server.perTurnApiKeys.set(this.req.sessionId, {
+        run: this,
+        ...this.req.perTurnKey,
+      })
+      delete this.req.perTurnKey
+    }
     const selectedModel = this.req.model ?? this.server.defaultModel
     if (selectedModel !== undefined
       && !RunSession._sameModelSelection(this.agent.model.current(), selectedModel)) {
@@ -169,6 +193,9 @@ class RunSession {
     this.disposed = true
     if (this.agent !== undefined) this.server.agentRuns.delete(this.agent)
     this.server.requestContext.clear(this.req.sessionId)
+    delete this.req.perTurnKey
+    const keyEntry = this.server.perTurnApiKeys.get(this.req.sessionId)
+    if (keyEntry?.run === this) this.server.perTurnApiKeys.delete(this.req.sessionId)
     if (this.handle !== undefined) await this.handle.dispose()
   }
 
@@ -235,7 +262,7 @@ class RunSession {
 }
 
 class TrpcJsonRpcServer {
-  constructor(ctx, transport) {
+  constructor(ctx, transport, config = {}) {
     this.ctx = ctx
     this.transport = transport
     this.cwd = process.cwd()
@@ -245,6 +272,8 @@ class TrpcJsonRpcServer {
     this.runs = new Map()
     this.cleanups = new Map()
     this.agentRuns = new Map()
+    this.perTurnApiKeys = new Map()
+    this.providerApis = { ...(config.providerApis ?? {}) }
     this.disposers = []
 
     this.backend = ctx.get('trpcSessionBackend')
@@ -265,6 +294,56 @@ class TrpcJsonRpcServer {
       const run = this.agentRuns.get(agent)
       if (run !== undefined) run.onAssistantFrame(frame)
     }))
+    this.disposers.push(ctx.on('llm-pi-ai/request-headers', (request, headers, next) => {
+      this._applyPerTurnApiKey(request, headers)
+      return next()
+    }))
+  }
+
+  _prepareModel(model) {
+    if (model === undefined || model === null || typeof model !== 'object') {
+      return { selection: model, perTurnKey: undefined }
+    }
+    if (!Object.hasOwn(model, 'apiKey')) {
+      return { selection: model, perTurnKey: undefined }
+    }
+    const { apiKey, ...selection } = model
+    if (apiKey === undefined) return { selection, perTurnKey: undefined }
+    if (typeof apiKey !== 'string' || apiKey.trim().length === 0) {
+      throw new TypeError('session/trpc-prompt model.apiKey must be a non-empty string')
+    }
+    const trimmedApiKey = apiKey.trim()
+    if (typeof selection.provider !== 'string' || selection.provider.length === 0) {
+      throw new TypeError('session/trpc-prompt model.apiKey requires a non-empty provider')
+    }
+    if (!Object.hasOwn(this.providerApis, selection.provider)) {
+      throw new Error(
+        `per-turn api_key requires provider "${selection.provider}" to be configured in DSHConfig.model`,
+      )
+    }
+    const api = this.providerApis[selection.provider]
+    if (typeof api !== 'string' || !Object.hasOwn(AUTH_HEADERS, api)) {
+      throw new Error(`unsupported provider API "${api}" for per-turn api_key`)
+    }
+    return {
+      selection,
+      perTurnKey: {
+        provider: selection.provider,
+        api,
+        apiKey: trimmedApiKey,
+      },
+    }
+  }
+
+  _applyPerTurnApiKey(request, headers) {
+    if (request.sessionId === undefined) return
+    const entry = this.perTurnApiKeys.get(String(request.sessionId))
+    if (entry === undefined || entry.provider !== request.provider) return
+    const auth = AUTH_HEADERS[entry.api]
+    if (auth === undefined) {
+      throw new Error(`unsupported provider API "${entry.api}" for per-turn api_key`)
+    }
+    headers.set(auth.name, `${auth.prefix}${entry.apiKey}`)
   }
 
   async initialize(params = {}) {
@@ -336,6 +415,7 @@ class TrpcJsonRpcServer {
       throw new TypeError('session/trpc-prompt jsonl must be a string')
     }
 
+    const preparedModel = this._prepareModel(params.model)
     return this.startRun({
       sessionId: params.sessionId,
       contentBlocks: params.contentBlocks,
@@ -343,7 +423,8 @@ class TrpcJsonRpcServer {
       jsonl: hasJsonl ? params.jsonl : undefined,
       cwd: typeof params.cwd === 'string' && params.cwd.length > 0 ? params.cwd : undefined,
       meta: params.meta && typeof params.meta === 'object' ? params.meta : {},
-      model: params.model,
+      model: preparedModel.selection,
+      perTurnKey: preparedModel.perTurnKey,
     })
   }
 
@@ -474,14 +555,15 @@ class TrpcJsonRpcServer {
     await Promise.allSettled(runs.map(run => run.dispose()))
     await Promise.allSettled([...this.cleanups.values()])
     this.cleanups.clear()
+    this.perTurnApiKeys.clear()
     return {}
   }
 }
 
-export function apply(ctx) {
+export function apply(ctx, config = {}) {
   const rootFiber = ctx[Context.root].fiber
   const transport = new JsonRpcLineTransport(process.stdin, process.stdout)
-  const server = new TrpcJsonRpcServer(ctx, transport)
+  const server = new TrpcJsonRpcServer(ctx, transport, config)
 
   let exitTask
   const disposeAndExit = () => {

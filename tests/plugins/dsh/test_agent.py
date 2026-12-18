@@ -1196,6 +1196,34 @@ def test_default_model_is_resolved_into_prompt(tmp_path):
     asyncio.run(scenario())
 
 
+def test_custom_dsh_input_sets_per_turn_api_key(tmp_path):
+
+    async def scenario():
+
+        async def custom_dsh_input(ctx, run_input):
+            run_input.model.api_key = "user-secret"
+
+        agent = DSHAgent(
+            name="dsh_agent",
+            dsh_conf=_dsh_conf(tmp_path),
+            custom_dsh_input=custom_dsh_input,
+        )
+        runtime = _FakeRuntime()
+        agent._runtime = runtime
+        await agent.init()
+
+        await _run_single_turn(agent, _text("question"))
+        request = runtime.requests[0]
+        assert request.to_params()["model"] == {
+            "provider": "openai",
+            "model": "test-model",
+            "apiKey": "user-secret",
+        }
+        assert "user-secret" not in str(request.meta)
+
+    asyncio.run(scenario())
+
+
 def test_custom_dsh_input_sets_provider_and_model(tmp_path):
 
     async def scenario():
