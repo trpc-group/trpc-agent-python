@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.4](https://github.com/trpc-group/trpc-agent-python/releases/tag/v1.2.4) (2026-12-18)
+
+### Bug Fixes
+
+* Filter: Re-raised `event.error` in `run_stream_filters` instead of yielding `None`, so exceptions from filters and stream handles now propagate to the caller. ([#391](https://github.com/trpc-group/trpc-agent-python/pull/391))
+* Model: Passed `reasoning_content` back to thinking models on subsequent turns. Explicitly enabled reasoning keeps it on every assistant message (using an empty string on turns without reasoning), explicitly disabled reasoning strips it, and the default follows the model's own chain of thought. DeepSeek, Hunyuan, GLM, and Kimi now receive the reasoning content required for tool-call continuations, and reasoning-only turns are kept. ([#390](https://github.com/trpc-group/trpc-agent-python/pull/390))
+
 ## [1.2.3](https://github.com/trpc-group/trpc-agent-python/releases/tag/v1.2.3) (2026-12-09)
 
 ### Bug Fixes
