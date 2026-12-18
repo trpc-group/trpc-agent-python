@@ -12,9 +12,7 @@ from typing import Optional
 
 from trpc_agent_sdk.log import logger
 
-from .. import _constants as const
 from ._base import OpenAIAdapter
-from ._base import has_reasoning_content
 
 
 class DeepSeekAdapter(OpenAIAdapter):
@@ -41,13 +39,6 @@ class DeepSeekAdapter(OpenAIAdapter):
 
     def should_include_thought_signature(self) -> bool:
         return False
-
-    def should_backfill_reasoning_content(self, role: str, message: dict[str, Any]) -> bool:
-        if not self.is_v4_model() or role != const.ASSISTANT:
-            return False
-        if has_reasoning_content(message):
-            return False
-        return bool(message.get(const.CONTENT) or message.get(const.TOOL_CALLS))
 
     def build_response_format(self, config: Any) -> tuple[bool, Optional[dict[str, Any]]]:
         if config.response_mime_type != "application/json":

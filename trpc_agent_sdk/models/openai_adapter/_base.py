@@ -13,8 +13,6 @@ from typing import Optional
 
 from trpc_agent_sdk.types import FunctionCall
 
-from .. import _constants as const
-
 _TOOL_PROMPT_MARKERS = (
     "<tools",
     "<tool_description",
@@ -59,19 +57,6 @@ class OpenAIAdapter:
     def should_include_thought_signature(self) -> bool:
         """Whether tool call history should include thought_signature."""
         return True
-
-    def should_backfill_reasoning_content(self, role: str, message: dict[str, Any]) -> bool:
-        """Whether assistant history should include an empty reasoning_content field."""
-        return False
-
-    def should_preserve_reasoning_content(self) -> bool:
-        """Whether assistant history should carry back the model's reasoning_content.
-
-        Most OpenAI-compatible reasoning models expect prior thinking to be
-        stripped from the request. Providers that require the reasoning to be
-        replayed (e.g. Hunyuan hy3) override this to return True.
-        """
-        return False
 
     def build_response_format(self, config: Any) -> tuple[bool, Optional[dict[str, Any]]]:
         """Return provider-specific response_format.
@@ -185,8 +170,3 @@ class ToolPromptTextFilterMixin:
         if not marker_positions:
             return -1, None
         return min(marker_positions, key=lambda item: item[0])
-
-
-def has_reasoning_content(message: dict[str, Any]) -> bool:
-    """Return whether message already includes reasoning_content."""
-    return const.REASONING_CONTENT in message
