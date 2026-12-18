@@ -40,7 +40,12 @@ STEERING_TEXT = ("Sorry, I said it wrong. Please check Shanghai's weather instea
 
 def _create_runner(session_service: InMemorySessionService) -> Runner:
     from agent.agent import root_agent
-    return Runner(app_name=APP_NAME, agent=root_agent, session_service=session_service)
+    return Runner(
+        app_name=APP_NAME,
+        agent=root_agent,
+        session_service=session_service,
+        close_session_service_on_close=False,
+    )
 
 
 def _elapsed(start: float) -> str:
@@ -87,86 +92,89 @@ async def main() -> None:
 
     session_id = str(uuid.uuid4())
     session_service = InMemorySessionService()
-    runner = _create_runner(session_service)
-    steering_runner = _create_runner(session_service)
-
-    start = time.monotonic()
-    steering_status = None
-    cities = []
-    seen_calls = set()
-    seen_responses = set()
-    final_parts = []
-
-    print(f"session={session_id}")
-    print(f"user: {QUERY}")
-    print("assistant: ", end="", flush=True)
-
     try:
-        async for event in runner.run_async(
-                user_id=USER_ID,
-                session_id=session_id,
-                new_message=Content(parts=[Part.from_text(text=QUERY)]),
-        ):
-            if event.partial and event.content:
-                for part in event.content.parts:
-                    if part.text and not part.thought:
-                        print(part.text, end="", flush=True)
-            elif event.content:
-                for part in event.content.parts:
-                    if part.text and not part.thought:
-                        final_parts.append(part.text)
+        runner = _create_runner(session_service)
+        steering_runner = _create_runner(session_service)
 
-            for call in event.get_function_calls():
-                call_key = (call.id, call.name, str(call.args))
-                if call_key in seen_calls:
-                    continue
-                seen_calls.add(call_key)
-                city = (call.args or {}).get("city")
-                print(f"\n[{_elapsed(start)}] [function call] {call.name}({call.args})")
-                if city:
-                    cities.append(city)
+        start = time.monotonic()
+        steering_status = None
+        cities = []
+        seen_calls = set()
+        seen_responses = set()
+        final_parts = []
 
-                # Send steering while the first weather tool is running. The
-                # agent resumes only after this loop body returns, so the
-                # message is already queued when DSHAgent reaches its steering
-                # checkpoint for this frame and sends it to DSH right away.
-                if steering_status is None:
-                    steering_status = await steering_runner.send_steering(
-                        user_id=USER_ID,
-                        session_id=session_id,
-                        content=Content(role="user", parts=[Part.from_text(text=STEERING_TEXT)]),
-                    )
-                    print(f"[{_elapsed(start)}] [steering] status={steering_status} "
-                          f"text={STEERING_TEXT!r}")
+        print(f"session={session_id}")
+        print(f"user: {QUERY}")
+        print("assistant: ", end="", flush=True)
 
-            for response in event.get_function_responses():
-                response_key = (response.id, response.name)
-                if response_key in seen_responses:
-                    continue
-                seen_responses.add(response_key)
-                print(f"\n[{_elapsed(start)}] [function response] {response.name}: {response.response}")
+        try:
+            async for event in runner.run_async(
+                    user_id=USER_ID,
+                    session_id=session_id,
+                    new_message=Content(parts=[Part.from_text(text=QUERY)]),
+            ):
+                if event.partial and event.content:
+                    for part in event.content.parts:
+                        if part.text and not part.thought:
+                            print(part.text, end="", flush=True)
+                elif event.content:
+                    for part in event.content.parts:
+                        if part.text and not part.thought:
+                            final_parts.append(part.text)
+
+                for call in event.get_function_calls():
+                    call_key = (call.id, call.name, str(call.args))
+                    if call_key in seen_calls:
+                        continue
+                    seen_calls.add(call_key)
+                    city = (call.args or {}).get("city")
+                    print(f"\n[{_elapsed(start)}] [function call] {call.name}({call.args})")
+                    if city:
+                        cities.append(city)
+
+                    # Send steering while the first weather tool is running. The
+                    # agent resumes only after this loop body returns, so the
+                    # message is already queued when DSHAgent reaches its steering
+                    # checkpoint for this frame and sends it to DSH right away.
+                    if steering_status is None:
+                        steering_status = await steering_runner.send_steering(
+                            user_id=USER_ID,
+                            session_id=session_id,
+                            content=Content(role="user", parts=[Part.from_text(text=STEERING_TEXT)]),
+                        )
+                        print(f"[{_elapsed(start)}] [steering] status={steering_status} "
+                              f"text={STEERING_TEXT!r}")
+
+                for response in event.get_function_responses():
+                    response_key = (response.id, response.name)
+                    if response_key in seen_responses:
+                        continue
+                    seen_responses.add(response_key)
+                    print(f"\n[{_elapsed(start)}] [function response] {response.name}: {response.response}")
+        finally:
+            await runner.close()
+            await steering_runner.close()
+            await root_agent.destroy()
+
+        final_text = "".join(final_parts)
+        print()
+        print(f"function call cities: {cities}")
+        print(f"final answer: {final_text}")
+        await _print_snapshot(session_service, session_id)
+        await _print_session_events(session_service, session_id)
+
+        if steering_status is None:
+            raise RuntimeError("steering was not sent")
+        if not steering_status.ok:
+            raise RuntimeError(f"steering was not accepted: {steering_status.error_msg}")
+        if cities[:2] != ["Beijing", "Shanghai"]:
+            raise RuntimeError(f"steering was not applied: tool call cities={cities}")
+        if not final_text.strip():
+            raise RuntimeError("agent returned an empty final answer")
+
+        print("steering verified")
     finally:
-        await runner.close()
-        await steering_runner.close()
-        await root_agent.destroy()
-
-    final_text = "".join(final_parts)
-    print()
-    print(f"function call cities: {cities}")
-    print(f"final answer: {final_text}")
-    await _print_snapshot(session_service, session_id)
-    await _print_session_events(session_service, session_id)
-
-    if steering_status is None:
-        raise RuntimeError("steering was not sent")
-    if not steering_status.ok:
-        raise RuntimeError(f"steering was not accepted: {steering_status.error_msg}")
-    if cities[:2] != ["Beijing", "Shanghai"]:
-        raise RuntimeError(f"steering was not applied: tool call cities={cities}")
-    if not final_text.strip():
-        raise RuntimeError("agent returned an empty final answer")
-
-    print("steering verified")
+        await session_service.close()
 
 
 if __name__ == "__main__":

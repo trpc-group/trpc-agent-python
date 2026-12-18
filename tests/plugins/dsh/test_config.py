@@ -39,6 +39,31 @@ def test_selected_model_to_spec():
     }
 
 
+def test_selected_model_api_key_to_spec_and_repr():
+    model = DSHRunModel(provider="p", model="m", api_key="secret")
+    assert model.to_spec() == {
+        "provider": "p",
+        "model": "m",
+        "apiKey": "secret",
+    }
+    assert "secret" not in repr(model)
+
+
+def test_api_key_whitespace_is_stripped():
+    model = DSHRunModel(provider="p", model="m", api_key="  secret\n")
+    assert model.api_key == "secret"
+    assert model.to_spec()["apiKey"] == "secret"
+
+    provider = DSHModelProvider(
+        provider="p",
+        api=DSHProviderAPI.OPENAI_COMPLETIONS,
+        base_url="http://gateway",
+        models=[DSHModel(id="m")],
+        api_key="\tsecret  ",
+    )
+    assert provider.api_key == "secret"
+
+
 @pytest.mark.parametrize("kwargs, match", [
     ({
         "provider": "",
@@ -53,6 +78,11 @@ def test_selected_model_to_spec():
         "model": "m",
         "reasoning_effort": ""
     }, "reasoning_effort"),
+    ({
+        "provider": "p",
+        "model": "m",
+        "api_key": "   "
+    }, "api_key"),
 ])
 def test_selected_model_validation(kwargs, match):
     with pytest.raises(ValueError, match=match):

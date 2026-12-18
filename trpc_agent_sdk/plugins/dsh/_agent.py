@@ -106,17 +106,19 @@ class DSHAgent(BaseAgent):
     is sent. Mutate ``run_input`` in place; the framework always sends the
     object it built, so returning a new ``DSHRunInput`` is not supported.
     Typical uses are setting a per-user ``cwd``, selecting per-turn
-    ``model``, adding a durable attachment block, or replacing
-    ``run_input.jsonl``.
+    ``model``, supplying a per-user ``api_key``, adding a durable attachment
+    block, or replacing ``run_input.jsonl``.
 
     When ``DSHConfig.model`` is configured, ``run_input.model`` is initialized
     with the configured default ``provider`` / ``model`` but without a
     ``reasoning_effort``; adjust its ``provider`` / ``model`` /
-    ``reasoning_effort`` fields or assign a replacement. After the callback,
-    when ``reasoning_effort`` is still ``None``, it is resolved from the
-    selected model's catalog entry. When ``DSHConfig.model`` is ``None``,
-    ``run_input.model`` starts as ``None`` and is forwarded without catalog
-    validation if set; ``None`` means using the runtime default model.
+    ``reasoning_effort`` / ``api_key`` fields or assign a replacement. After
+    the callback, when ``reasoning_effort`` is still ``None``, it is resolved
+    from the selected model's catalog entry. When ``DSHConfig.model`` is
+    ``None``, ``run_input.model`` starts as ``None`` and is forwarded without
+    catalog validation if set; ``None`` means using the runtime default model,
+    and per-turn ``api_key`` overrides are unavailable in that mode because the
+    server has no provider protocol metadata.
 
     ``Part.file_data`` URIs that are not base64 data URIs are skipped with a
     warning; the callback can inspect ``ctx.user_content`` and append a

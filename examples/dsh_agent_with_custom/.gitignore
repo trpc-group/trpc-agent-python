@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+
+# DSH runtime data; only the profile template is tracked.
+dsh-home/attachments/
+dsh-home/sessions/
+dsh-home/storages/
+dsh-home/cache/
+dsh-home/logs/
+dsh-home/.credentials.yaml
+dsh-home/.anonymous-user-id
+dsh-home/profiles/custom/node_modules/
+dsh-home/profiles/custom/pnpm-lock.yaml
+dsh-home/profiles/custom/.plugin-manager/
+dsh-home/profiles/custom/compatibility.json
+
+dsh-workspace/
