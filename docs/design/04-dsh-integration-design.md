@@ -1139,6 +1139,10 @@ class DshClient:
 | `description` | `str` | Agent 描述，可选 |
 | `custom_persistent` | `bool` | 默认 `False`：框架托管 JSONL；`True`：用户插件负责存取 JSONL，框架不传 `jsonl`、不调 `session/trpc-jsonl`、不写 `Session.state` |
 | `custom_dsh_input` | `Callable[[InvocationContext, DSHRunInput], Awaitable[None]] \| None` | 单轮回调；原地改 `run_input` 的 content_blocks / cwd / meta / model，不需要返回值；`custom_persistent=False` 时还可以改 jsonl。默认转换跳过的 `file_data` 可以在这里补 block |
+| `before_model_callback` | `ModelCallback \| None` | 复用 `trpc_agent_sdk.agents` 的 callback 类型；本轮第一个转换出 Event 的 DSH frame 触发一次（不是模型请求发出前），传空 `LlmRequest()`；修改 `LlmRequest` 不影响 DSH，返回值忽略 |
+| `after_model_callback` | `ModelCallback \| None` | 每个 `assistant/message` 转出的 Event 触发一次，直接传该 Event（`Event` 继承 `LlmResponse`）；传入的是后续 trace、yield 和落 Session 的同一对象，原地修改会保留；不按 delta 触发 |
+| `before_tool_callback` | `ToolCallback \| None` | assistant Event 里的 `function_call` part 触发，传 `BaseTool` 代理、`FunctionCall.args` 和 `None`；不是执行前钩子，DSH 不等回调结束才执行工具；原地改 `args` 会保留在 Event 里；不解析 `tool/call` frame |
+| `after_tool_callback` | `ToolCallback \| None` | `tool/result` Event 里的 `function_response` part 触发，传 `BaseTool` 代理、尽量从本轮 assistant Event 补齐的 `args` 和 `FunctionResponse.response`；传入的是 Event 里的活对象，原地修改会保留 |
 
 `DSHConfig` 的字段分三组：
 
@@ -1192,7 +1196,7 @@ examples/dsh_agent/
 | `init()` | 首次调用时创建 `DSHRuntime`，再转调 `DSHRuntime.init()`，拉起 dsh、完成握手；`DSHConfig.model` 有配置时模型来自该配置，为 `None` 时从 DSH profile 的 `agent-default-model` 读取默认模型；顺序重复调用 no-op |
 | `destroy()` | 转调 `DSHRuntime.destroy()`，shutdown、回收子进程，并把 `_runtime` 置空；顺序重复调用 no-op |
 | `_prepare_run(ctx)` | 构造本轮 `DSHRunInput`：转换 text / inline_data / base64 data URI，跳过不支持的 `file_data` 并打 warning；托管模式从 `Session.state` 读 JSONL，用户自管模式用 `None`；跑 `custom_dsh_input`，校验 jsonl 和整体字段，再按最终选中的模型解析默认 `reasoning_effort` |
-| `_run_async_impl(ctx)` | 创建 `_EventConverter`、消费 `Frame` 并 yield tRPC Event；托管模式在正常完成或 `runtime.run()` 抛错后通过 `session/trpc-jsonl` 取回最终 JSONL，放进不可见 Event 的 `state_delta` |
+| `_run_async_impl(ctx)` | 创建 `_EventConverter`、消费 `Frame` 并 yield tRPC Event；按事件触发 model/tool callbacks；托管模式在正常完成或 `runtime.run()` 抛错后通过 `session/trpc-jsonl` 取回最终 JSONL，放进不可见 Event 的 `state_delta` |
 
 `DSHConfig.__post_init__` 会调用 `default_model()` 校验并提取默认模型：只有一个 `DSHModel` 时直接把它作为默认模型返回，不修改它的 `default` 字段；有多个 `DSHModel` 时必须且只能有一个 `default=True`，否则抛 `ValueError`。`default_model()` 每次调用都会从 `DSHConfig.model` 的当前配置重新计算，返回对应的 `DSHRunModel`；`DSHConfig.model` 为 `None` 时返回 `None`。
 
@@ -1251,6 +1255,66 @@ provider 网关
 `Notification` 是 `{ method, payload }`；`DshClient` 从 `payload["sessionId"]` 取路由键。`Frame` 是三种通知的 union：`DeltaFrame`（助手流）、`EventFrame`（`session.event` 信封：`event_type` / `data`）、`StatusFrame`（`session.status`）。各个 `from_payload()` 只做字段提取和校验，`EventFrame.data` 直接引用 payload 里的 dict，不做 JSON 二次解析或深拷贝。`_EventConverter.convert()` 用 `isinstance()` 分派；`StatusFrame` 只用于 runtime 判断 `idle`，不转成 tRPC Event。
 
 关系：`DSHAgent` 持有 `DSHRuntime`；每轮 `_run_async_impl` 创建一个 `_EventConverter`，把 `DeltaFrame` / `EventFrame` 转成 tRPC Event。`DSHRuntime` 自己负责 spawn/stop dsh 子进程，并持有 `DshClient`。`DshClient` 用官方 `HarnessClient` 启动进程、走 `session/trpc-prompt`；它额外起一个 notification 分发线程，从 `HarnessClient.next_notification()` 读取通知，按 `sessionId` 投递到 asyncio 队列。`DSHRuntime.run(run_input)` 用 `async with client.subscribe(run_input.session_id) as queue` 订阅本 session，再通过 `asyncio.to_thread` 发 `session/trpc-prompt`（参数由 `run_input.to_params()` 生成），之后从 `queue` 持续取通知并 yield `Frame`，直到 `session.status idle`。`custom_persistent=True` 时 prompt 不带 `jsonl`，runtime 也不调 `get_jsonl()`。事件转换放在 `_agent.py` 的 `_EventConverter` 里，会话快照的读写留在 `DSHAgent` 层，都不单独建模块，也不塞进 `DSHRuntime`。
+
+**model/tool 回调（callbacks）。**
+
+`DSHAgent` 的 model/tool 回调直接复用 `trpc_agent_sdk/agents/_callback.py` 里已有的 `ModelCallback` / `ToolCallback` 定义，和 `LlmAgent` 使用同一套字段类型和调用签名；`before_agent_callback` / `after_agent_callback` 继续由 `BaseAgent` 的 `AgentCallbackFilter` 提供。不新增 callback 类型，也不扩展 JSON-RPC 协议：DSH 已经把全部 `session.event` 推给 Python，回调只消费 `event = converter.convert(frame)` 转出的结果。每轮 `_run_async_impl` 创建一个 `_CallbackInvoker`，本轮的 `before_model_called` 标记和 `pending_tool_args` 都收在它内部，run 结束随实例丢弃。
+
+```text
+DSHAgent._run_async_impl(ctx)
+        │
+        │ 每轮创建
+        ▼
+ _CallbackInvoker(ctx, 四个 callback)
+   _before_model_called / _pending_tool_args
+        │
+        │ async for frame in runtime.run(run_input):
+        ▼
+ event = converter.convert(frame)
+        │
+        ├── event is None ──────────────► skip
+        │
+        └── await callback_invoker.on_event(event)
+               │
+               ├── 首个 event ─────────► before_model_callback(ctx, LlmRequest())  ← 每轮只触发一次
+               │
+               ├── event.partial is True ─► return（流式 delta 不触发其他回调）
+               │
+               ├── FunctionResponse parts ─► after_tool_callback(
+               │                                  ctx,
+               │                                  _DSHTool(name, call_id),
+               │                                  args,
+               │                                  response,
+               │                              )
+               │
+               └── assistant Event
+                      ├─► after_model_callback(ctx, event)
+                      └─► for each FunctionCall part:
+                            ├─► _pending_tool_args[call_id] = args
+                            └─► before_tool_callback(
+                                    ctx,
+                                    _DSHTool(name, call_id),
+                                    args,
+                                    None,
+                                )
+```
+
+| 回调 | 触发来源 | 回调参数 | 能读取的内容 | 限制 |
+|---|---|---|---|---|
+| `before_model_callback` | 本轮第一个转换出 Event 的 DSH frame 触发一次（不是模型请求发出前） | `(ctx, LlmRequest())` | 无 | 每轮 run 只触发一次；`LlmRequest` 是空的，`contents` / `config` / `tools_dict` / `model` 不做映射，改了也不影响 DSH；DSH 不会在 `step/start` 把完整请求发给 Python |
+| `after_model_callback` | `assistant/message` 转出的 Event | `(ctx, llm_response)` | Event 对象，`Event` 继承 `LlmResponse`，可读 `content`（text、reasoning、tool calls）、`usage_metadata`、`interrupted` | 每个完整 `assistant/message` 触发一次，不按 delta 触发；没有 `assistant/message` 的失败/中止 attempt 不触发；传入的 Event 是后续 trace、yield 和落 Session 的同一对象，原地修改会保留 |
+| `before_tool_callback` | assistant Event 里的 `function_call` part | `(ctx, tool, args, None)` | `tool.name`、`tool.call_id`、`FunctionCall.args` | 不解析 `tool/call` frame；没有 `function_call` 就不触发；`tool` 只是 `BaseTool` 代理，没有真实 description 或 schema；不是执行前钩子，DSH 不等待回调结束才执行工具；原地改 `args` 会保留在 Event 里 |
+| `after_tool_callback` | `tool/result` Event 里的 `function_response` part | `(ctx, tool, args, response)` | `tool.name`、`tool.call_id`、`args`、`response`（即 `FunctionResponse.response`，通常为 `{"result": ...}`，出错时带 `is_error=True`） | `args` 按 `call_id` 从同一轮前面 assistant Event 的 function call 取，找不到就给 `{}`；`args` 和 `response` 是 Event 里的活对象，原地修改会保留；DSH 的 `meta` 不在 Event 里，不额外映射 |
+
+调用规则和修改约定：
+
+- 不再有独立的 `_EventCallbackDispatcher` 或 `callbacks.dispatch(frame)`；`_run_async_impl` 每轮创建一个 `_CallbackInvoker`，收到 `converter.convert(frame)` 的非空 Event 后调用 `callback_invoker.on_event(event)`。`tool/call` frame 本身不产 Event，所以 `before_tool_callback` 在 assistant Event 转出时按其中的 `function_call` 触发，`after_tool_callback` 在 `tool/result` Event 转出时按 `function_response` 触发。
+- `_CallbackInvoker` 放在 `_agent.py` 里、`DSHAgent` 后面，不导出到 `plugins/dsh/__init__.py`；本轮状态 `_before_model_called`、`_pending_tool_args` 都在实例内部。`_pending_tool_args` 按本轮 assistant Event 填充，run 结束、异常或 cancel 时随 `_CallbackInvoker` 一起丢弃，不跨 run 共享，不需要单独的清理代码。其他 DSH session（例如 subagent）的通知在 `DshClient` 按 `sessionId` 订阅时已经被过滤，不会进入当前 invocation。
+- `_DSHTool` 是内部的 `BaseTool` 子类，只暴露 `name` 和本次 `call_id`，`description` 为空，`_run_async_impl` 抛错表示工具只在 DSH runtime 里执行。
+- `_EventConverter` 保持原有的 `frame -> Event` 解析，不依赖 `DSHAgent`；回调侧只消费转换后的 Event 结构。`_CallbackInvoker._invoke` 复用 `CallbackFilter.canonical_callbacks`，支持单个回调或列表、同步或 async 函数，按回调列表顺序逐个 `await`，不并发建 task。回调返回值全部忽略；普通异常记 warning 后继续（fail-open），不影响 DSH 流程。
+- 回调拿到的是转换后的活对象，不做拷贝：`after_model` 直接收到 Event，`before_tool` 的 `args` 和 `after_tool` 的 `args` / `response` 是 Event 里解析出的 dict，原地修改会保留在随后 trace、yield 和写入 Session 的 Event 里。`LlmRequest()` 和 `_DSHTool` 每次调用新建；`before_model` 的 `LlmRequest` 改了不影响 DSH 流程。返回值始终被忽略，不会影响 DSH、事件流或其他回调。
+- `ModelCallback` / `ToolCallback` 在 `LlmAgent` 下通过返回值短路或替换请求、响应、工具结果的能力在 `DSHAgent` 下不生效；需要修改 DSH 行为时应使用 DSH 插件或自定义 runtime。
+- 测试覆盖事件顺序、空 `LlmRequest`、首个转换 Event 才触发 `before_model`、回调直接拿到转换后的 Event/args/response、fail-open、没有 `assistant/message` 不触发 `after_model`、`before_tool` 无回调时 `after_tool` 仍能拿到 args、跨 run 局部 args 不泄漏以及畸形 tool 事件跳过。
 
 ### trpc-jsonrpc-server
 
