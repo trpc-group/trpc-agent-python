@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 
 import pytest
 
@@ -189,13 +191,52 @@ class TestWrapStdinHeredoc:
         cmd = wrap_stdin_heredoc("set -e; cd .; LC_ALL=C tr a-z A-Z | cat", payload)
         assert subprocess.check_output(["bash", "-c", cmd], stdin=subprocess.DEVNULL) == payload.upper()
 
+    @pytest.mark.parametrize("command, expected", [
+        ("", b""),
+        (" \t\n", b""),
+        ("# comment only", b""),
+        ("echo hi \\", b"hi  \n"),
+        ("echo hi |", b""),
+        ("echo hi &&", b"hi\n"),
+        ("echo hi ||", b"hi\n"),
+        ("cat <<'INNER'\nhello\nINNER", b"hello\n"),
+        ("cat <<'INNER'\nhello", b"hello\n"),
+    ])
+    def test_stdin_preserves_shell_command_boundaries(self, command, expected):
+        cmd = wrap_stdin_heredoc(command, b"abc\n")
+        assert subprocess.check_output(["bash", "-c", cmd], stdin=subprocess.DEVNULL) == expected
+
+    @pytest.mark.parametrize("size", [3, 65536])
+    @pytest.mark.parametrize("suffix", [b"", b"\n"])
+    def test_stdin_can_be_rewound_with_or_without_final_newline(self, size, suffix):
+        payload = b"x" * size + suffix
+        probe = (
+            "import sys; stream = sys.stdin.buffer; "
+            "stream.read(); stream.seek(0); sys.stdout.buffer.write(stream.read())"
+        )
+        cmd = wrap_stdin_heredoc(f"{shell_quote(sys.executable)} -c {shell_quote(probe)}", payload)
+        assert subprocess.check_output(["bash", "-c", cmd]) == payload
+
+    def test_stdin_file_unlinked_before_command_and_status_preserved(self, tmp_path):
+        cmd = wrap_stdin_heredoc('ls -A "$TMPDIR"; cat; exit 17', b"abc")
+        result = subprocess.run(["bash", "-c", cmd], capture_output=True, env={**os.environ, "TMPDIR": str(tmp_path)})
+        assert result.returncode == 17
+        assert result.stdout == b"abc"
+        assert not list(tmp_path.iterdir())
+
+    def test_stdin_setup_failure_skips_command(self, tmp_path):
+        cmd = wrap_stdin_heredoc("echo unexpected", b"abc")
+        env = {**os.environ, "TMPDIR": str(tmp_path / "missing")}
+        result = subprocess.run(["bash", "-c", cmd], capture_output=True, env=env)
+        assert result.returncode != 0
+        assert not result.stdout
+
     def test_basic_structure(self):
         out = wrap_stdin_heredoc("python3", b"print('hi')\n")
-        opening, body, closing = out.rsplit("\n", 2)
-        assert "python3" in opening
-        assert closing.startswith("TRPC_STDIN_EOF_")
-        assert opening.endswith(f"<< '{closing}'")
-        assert body == "print('hi')"
+        assert "python3" in out
+        marker = out.split("<< '", 1)[1].split("'", 1)[0]
+        assert marker.startswith("TRPC_STDIN_EOF_")
+        assert f"<< '{marker}'\nprint('hi')\n{marker}\n" in out
 
     def test_marker_prefix_is_stable(self):
         out = wrap_stdin_heredoc("cmd", b"body\n")
@@ -203,8 +244,8 @@ class TestWrapStdinHeredoc:
 
     def test_empty_heredoc_closes_without_a_blank_line(self):
         out = wrap_stdin_heredoc("cmd", b"")
-        opening, closing = out.rsplit("\n", 1)
-        assert opening.endswith(f"<< '{closing}'")
+        marker = out.split("<< '", 1)[1].split("'", 1)[0]
+        assert f"<< '{marker}'\n{marker}\n" in out
 
     def test_utf8_payload_preserved(self):
         out = wrap_stdin_heredoc("cmd", "café🚀".encode("utf-8"))
@@ -242,8 +283,8 @@ class TestWrapStdinHeredoc:
 
     def test_multiline_payload_preserved(self):
         payload = b"line1\nline2\nline3\n"
-        out = wrap_stdin_heredoc("cmd", payload)
-        assert out.split("\n")[-4:-1] == ["line1", "line2", "line3"]
+        cmd = wrap_stdin_heredoc("cat", payload)
+        assert subprocess.check_output(["bash", "-c", cmd]) == payload
 
     def test_marker_collision_is_resolved(self, monkeypatch):
         """Regression guard for the `while marker in payload` retry.
@@ -287,7 +328,7 @@ class TestWrapStdinHeredoc:
 
         monkeypatch.setattr(_paths.secrets, "token_hex", fake_token_hex)
 
-        # Non-UTF-8 payload routes through _wrap_binary_stdin_heredoc.
+        # Non-UTF-8 payloads use the base64 writer.
         payload = b"\xff\xfe\x00\x80"
         # Embed the colliding marker inside the command itself.
         command = f"cat # TRPC_STDIN_EOF_{colliding_hex} sentinel"

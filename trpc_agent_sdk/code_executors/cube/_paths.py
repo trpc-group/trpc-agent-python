@@ -23,10 +23,6 @@ import secrets
 # content while remaining greppable in command logs.
 _HEREDOC_MARKER_PREFIX = "TRPC_STDIN_EOF"
 
-# Width of base64 lines emitted on the binary heredoc path. 76 matches
-# the canonical MIME wrapping width and keeps command logs readable.
-_BASE64_LINE_WIDTH = 76
-
 
 def shell_quote(value: str) -> str:
     """Single-quote a string for safe inclusion in a bash command line."""
@@ -64,55 +60,51 @@ def join_remote(remote_root: str, relative: str) -> str:
 
 
 def wrap_stdin_heredoc(command: str, stdin: bytes) -> str:
-    """Embed ``stdin`` in a Bash command without changing its bytes.
+    """Run a Bash script with byte-exact, seekable standard input.
 
-    The e2b SDK's ``commands.run(stdin=...)`` is a bool toggle, not a data
-    channel, so we transport the payload inside the command string
-    itself.
-
-    - **Text.** A quoted heredoc preserves empty and newline-terminated
-      text. For an unterminated last line, use Bash's ``printf`` builtin
-      with a fixed format and a single-quoted argument.
-    - **Binary.** Non-UTF-8 data and NUL bytes cannot be embedded in
-      a shell command. Decode them from a base64 heredoc instead.
-
-    The marker collision check inspects *both* ``payload`` and
-    ``command`` — a marker accidentally embedded in the wrapper
-    command (e.g. a multi-line shell function whose body contains the
-    chosen literal) would otherwise close the heredoc prematurely.
-
-    For shipping large binary blobs (assets, datasets, etc.), prefer
-    :meth:`CubeSandboxClient.upload_path` over piping through stdin.
+    The e2b SDK's stdin flag cannot carry the input bytes. Stage them in
+    the sandbox before the script so the shell parses the script on its
+    own, including any comments, pipelines or nested heredocs.
     """
-    # Apply stdin to the whole script, including workspace setup and
-    # pipelines. A separate closing line also handles trailing comments.
-    command = f"{{\n{command}\n}}"
+    # The original trailing heredoc completed a dangling operator or
+    # supplied an escaped space after a final backslash. A no-op redirect
+    # keeps that behavior without attaching the payload to the script.
+    if command.endswith("\\") or command.rstrip().endswith(("|", "&&", "|&")):
+        command += " <&0"
+
+    # Open the temporary file twice so the read offset stays at zero.
+    # The group opens its output before running rm, so the file has no
+    # directory entry by the time it contains data or the script runs.
+    writer = _stdin_writer(command, stdin)
+    return f"""\
+__trpc_stdin=$(mktemp) || exit 1
+exec < "$__trpc_stdin" || {{ rm -f -- "$__trpc_stdin"; exit 1; }}
+{{
+    rm -f -- "$__trpc_stdin" || exit 1
+    unset __trpc_stdin
+    {writer}
+}} >| "$__trpc_stdin" || exit 1
+{command}"""
+
+
+def _stdin_writer(command: str, stdin: bytes) -> str:
+    """Render a Bash command that writes the exact input bytes to stdout."""
     try:
         payload = stdin.decode("utf-8")
     except UnicodeDecodeError:
         payload = None
+
     if payload is None or "\x00" in payload:
-        return _wrap_binary_stdin_heredoc(command, stdin)
-    if payload and not payload.endswith("\n"):
-        # A heredoc needs a newline before its delimiter.
-        return f"{command} < <(printf '%s' {shell_quote(payload)})"
+        # encodebytes wraps at 76 columns and includes the final newline.
+        payload = base64.encodebytes(stdin).decode("ascii")
+        writer = "base64 -d"
+    elif payload and not payload.endswith("\n"):
+        # A heredoc would insert a newline before the closing marker.
+        return f"printf '%s' {shell_quote(payload)}"
+    else:
+        writer = "cat"
 
     marker = f"{_HEREDOC_MARKER_PREFIX}_{secrets.token_hex(8)}"
     while marker in payload or marker in command:
         marker = f"{_HEREDOC_MARKER_PREFIX}_{secrets.token_hex(8)}"
-    return f"{command} << '{marker}'\n{payload}{marker}"
-
-
-def _wrap_binary_stdin_heredoc(command: str, stdin: bytes) -> str:
-    """Render a base64 heredoc for bytes that cannot appear in a shell command.
-
-    The base64 alphabet excludes ``_`` so no marker collision with the
-    body is possible; the only retry case is a marker that already
-    appears inside ``command`` itself.
-    """
-    encoded = base64.b64encode(stdin).decode("ascii")
-    body = "\n".join(encoded[i:i + _BASE64_LINE_WIDTH] for i in range(0, len(encoded), _BASE64_LINE_WIDTH))
-    marker = f"{_HEREDOC_MARKER_PREFIX}_{secrets.token_hex(8)}"
-    while marker in command:
-        marker = f"{_HEREDOC_MARKER_PREFIX}_{secrets.token_hex(8)}"
-    return f"{command} < <(base64 -d << '{marker}'\n{body}\n{marker}\n)"
+    return f"{writer} << '{marker}'\n{payload}{marker}"

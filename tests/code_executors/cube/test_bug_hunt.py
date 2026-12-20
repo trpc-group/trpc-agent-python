@@ -144,7 +144,7 @@ def test_bug2_marker_collision_against_command(monkeypatch):
     # Collision detection must have consumed the first candidate and
     # selected the safe marker as the actual heredoc delimiter.
     assert calls["n"] >= 2
-    assert out.endswith(f"\n{safe_marker}")
+    assert f"\n{safe_marker}\n" in out
     assert f"<< '{safe_marker}'" in out
     # The adversarial line in the command remains as data, but it must
     # NOT match the chosen heredoc delimiter.
