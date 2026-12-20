@@ -328,10 +328,11 @@ class TestCommandsRun:
     async def test_stdin_is_heredoc_wrapped(self, fake_async_sandbox):
         fake_async_sandbox.commands.run = AsyncMock(return_value=_cmd_return(""))
         client = CubeSandboxClient(fake_async_sandbox, idle_timeout=60, execute_timeout=30)
-        await client.commands_run("python3", stdin=b"print('hi')")
+        await client.commands_run("python3", stdin=b"print('hi')\n")
 
         invoked_cmd = fake_async_sandbox.commands.run.await_args.args[0]
-        assert invoked_cmd.startswith("python3 << 'TRPC_STDIN_EOF_")
+        assert "python3" in invoked_cmd
+        assert "<< 'TRPC_STDIN_EOF_" in invoked_cmd
         assert "print('hi')" in invoked_cmd
 
     @pytest.mark.asyncio

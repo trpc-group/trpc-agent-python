@@ -64,22 +64,17 @@ def join_remote(remote_root: str, relative: str) -> str:
 
 
 def wrap_stdin_heredoc(command: str, stdin: bytes) -> str:
-    """Embed ``stdin`` as a bash heredoc so the command receives it as input.
+    """Embed ``stdin`` in a Bash command without changing its bytes.
 
     The e2b SDK's ``commands.run(stdin=...)`` is a bool toggle, not a data
     channel, so we transport the payload inside the command string
-    itself. Two paths are emitted depending on whether the payload is
-    valid UTF-8:
+    itself.
 
-    - **Text fast path.** UTF-8 payloads are inlined verbatim as
-      ``{command} << 'MARKER'``. The rendered command stays readable
-      in logs and incurs no extra subprocess.
-    - **Binary path.** Non-UTF-8 payloads are base64-encoded and routed
-      through ``base64 -d | {command}`` so the original bytes reach the
-      command's stdin byte-for-byte. ``base64`` ships with coreutils
-      and is present in every Cube/E2B template. The base64 alphabet
-      (``A-Za-z0-9+/=``) cannot contain ``_``, so the heredoc marker
-      can never collide with the payload on this path.
+    - **Text.** A quoted heredoc preserves empty and newline-terminated
+      text. For an unterminated last line, use Bash's ``printf`` builtin
+      with a fixed format and a single-quoted argument.
+    - **Binary.** Non-UTF-8 data and NUL bytes cannot be embedded in
+      a shell command. Decode them from a base64 heredoc instead.
 
     The marker collision check inspects *both* ``payload`` and
     ``command`` — a marker accidentally embedded in the wrapper
@@ -89,18 +84,27 @@ def wrap_stdin_heredoc(command: str, stdin: bytes) -> str:
     For shipping large binary blobs (assets, datasets, etc.), prefer
     :meth:`CubeSandboxClient.upload_path` over piping through stdin.
     """
+    # Apply stdin to the whole script, including workspace setup and
+    # pipelines. A separate closing line also handles trailing comments.
+    command = f"{{\n{command}\n}}"
     try:
         payload = stdin.decode("utf-8")
     except UnicodeDecodeError:
+        payload = None
+    if payload is None or "\x00" in payload:
         return _wrap_binary_stdin_heredoc(command, stdin)
+    if payload and not payload.endswith("\n"):
+        # A heredoc needs a newline before its delimiter.
+        return f"{command} < <(printf '%s' {shell_quote(payload)})"
+
     marker = f"{_HEREDOC_MARKER_PREFIX}_{secrets.token_hex(8)}"
     while marker in payload or marker in command:
         marker = f"{_HEREDOC_MARKER_PREFIX}_{secrets.token_hex(8)}"
-    return f"{command} << '{marker}'\n{payload}\n{marker}"
+    return f"{command} << '{marker}'\n{payload}{marker}"
 
 
 def _wrap_binary_stdin_heredoc(command: str, stdin: bytes) -> str:
-    """Render a base64-on-the-wire heredoc for non-UTF-8 stdin payloads.
+    """Render a base64 heredoc for bytes that cannot appear in a shell command.
 
     The base64 alphabet excludes ``_`` so no marker collision with the
     body is possible; the only retry case is a marker that already
@@ -111,4 +115,4 @@ def _wrap_binary_stdin_heredoc(command: str, stdin: bytes) -> str:
     marker = f"{_HEREDOC_MARKER_PREFIX}_{secrets.token_hex(8)}"
     while marker in command:
         marker = f"{_HEREDOC_MARKER_PREFIX}_{secrets.token_hex(8)}"
-    return f"base64 -d << '{marker}' | {command}\n{body}\n{marker}"
+    return f"{command} < <(base64 -d << '{marker}'\n{body}\n{marker}\n)"

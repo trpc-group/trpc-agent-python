@@ -233,7 +233,7 @@ class CubeSandboxClient:
         ``timed_out=True`` and ``exit_code=-1``, mirroring the
         local/container executors so upstream callers see a single,
         unified shape for "command did not succeed". Stdin (when
-        provided) is encoded as a bash heredoc because the e2b SDK's
+        provided) is embedded in the Bash command because the e2b SDK's
         ``stdin`` flag is not a data channel.
         """
         return await self._with_recovery(lambda: self._commands_run_once(

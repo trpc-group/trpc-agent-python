@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 
 from trpc_agent_sdk.code_executors.cube import _paths
@@ -72,7 +74,6 @@ class TestShellQuote:
         ``bash -c 'printf %s <quoted>'`` and assert the output equals
         the original.
         """
-        import subprocess
         quoted = shell_quote(raw)
         out = subprocess.check_output(
             ["bash", "-c", f"printf %s {quoted}"],
@@ -170,42 +171,48 @@ class TestJoinRemote:
 
 class TestWrapStdinHeredoc:
 
+    @pytest.mark.parametrize("payload", [
+        b"abc",
+        b"abc\n",
+        b"abc\n\n",
+        b"",
+        b"first\nsecond",
+        "中文".encode("utf-8"),
+        b"it's 100% literal: $HOME \\n `pwd`",
+    ])
+    def test_text_stdin_roundtrips_through_bash(self, payload):
+        cmd = wrap_stdin_heredoc("cat", payload)
+        assert subprocess.check_output(["bash", "-c", cmd]) == payload
+
+    @pytest.mark.parametrize("payload", [b"abc", b"abc\n", b"a\x00b", b"abc\xff"])
+    def test_stdin_reaches_pipeline_after_workspace_setup(self, payload):
+        cmd = wrap_stdin_heredoc("set -e; cd .; LC_ALL=C tr a-z A-Z | cat", payload)
+        assert subprocess.check_output(["bash", "-c", cmd], stdin=subprocess.DEVNULL) == payload.upper()
+
     def test_basic_structure(self):
-        out = wrap_stdin_heredoc("python3", b"print('hi')")
-        lines = out.split("\n")
-        # First line: <cmd> << 'MARKER'
-        assert lines[0].startswith("python3 << 'TRPC_STDIN_EOF_")
-        assert lines[0].endswith("'")
-        # Middle line: payload
-        assert lines[1] == "print('hi')"
-        # Last line: closing marker (no quotes)
-        assert lines[2].startswith("TRPC_STDIN_EOF_")
+        out = wrap_stdin_heredoc("python3", b"print('hi')\n")
+        opening, body, closing = out.rsplit("\n", 2)
+        assert "python3" in opening
+        assert closing.startswith("TRPC_STDIN_EOF_")
+        assert opening.endswith(f"<< '{closing}'")
+        assert body == "print('hi')"
 
     def test_marker_prefix_is_stable(self):
-        out = wrap_stdin_heredoc("cmd", b"body")
+        out = wrap_stdin_heredoc("cmd", b"body\n")
         assert "TRPC_STDIN_EOF_" in out
 
-    def test_closing_marker_matches_opening(self):
-        out = wrap_stdin_heredoc("cmd", b"body")
-        opening_line, body, closing_line = out.split("\n")
-        # Extract marker between "<< '" and "'".
-        start = opening_line.index("'") + 1
-        end = opening_line.rindex("'")
-        marker = opening_line[start:end]
-        assert closing_line == marker
+    def test_empty_heredoc_closes_without_a_blank_line(self):
+        out = wrap_stdin_heredoc("cmd", b"")
+        opening, closing = out.rsplit("\n", 1)
+        assert opening.endswith(f"<< '{closing}'")
 
     def test_utf8_payload_preserved(self):
         out = wrap_stdin_heredoc("cmd", "café🚀".encode("utf-8"))
         assert "café🚀" in out
 
     def test_binary_payload_routed_through_base64(self):
-        # Non-UTF-8 input must NOT be silently lossily decoded. It is
-        # routed through ``base64 -d | cmd`` so the original bytes
-        # reach the command's stdin verbatim.
         out = wrap_stdin_heredoc("cat", b"\xff\xfe\x00")
-        first_line = out.split("\n", 1)[0]
-        assert first_line.startswith("base64 -d << 'TRPC_STDIN_EOF_")
-        assert first_line.endswith("' | cat")
+        assert "base64 -d << 'TRPC_STDIN_EOF_" in out
         # Replacement chars (U+FFFD) must NOT appear anywhere in the
         # rendered command — the whole point of the binary path is
         # lossless transport.
@@ -213,7 +220,6 @@ class TestWrapStdinHeredoc:
 
     def test_binary_payload_byte_perfect_roundtrip_through_bash(self):
         """End-to-end: rendered command must hand binary bytes to stdin verbatim."""
-        import subprocess
         import tempfile
         from pathlib import Path
 
@@ -229,22 +235,15 @@ class TestWrapStdinHeredoc:
             assert result.returncode == 0
             assert sink.read_bytes() == payload
 
-    def test_utf8_payload_uses_text_fast_path(self):
-        # Valid UTF-8 must keep the simple `cmd << 'MARKER'` form so
-        # logs remain readable and no subprocess overhead is added.
-        out = wrap_stdin_heredoc("python3", "café🚀".encode("utf-8"))
-        assert out.startswith("python3 << 'TRPC_STDIN_EOF_")
+    def test_newline_terminated_utf8_uses_text_fast_path(self):
+        out = wrap_stdin_heredoc("python3", "café🚀\n".encode("utf-8"))
+        assert "<< 'TRPC_STDIN_EOF_" in out
         assert "base64 -d" not in out
 
     def test_multiline_payload_preserved(self):
-        payload = b"line1\nline2\nline3"
+        payload = b"line1\nline2\nline3\n"
         out = wrap_stdin_heredoc("cmd", payload)
-        # Payload is placed between opening and closing marker lines.
-        # So middle content is exactly 3 lines.
-        sections = out.split("\n")
-        # Opening, line1, line2, line3, closing = 5 elements.
-        assert len(sections) == 5
-        assert sections[1:4] == ["line1", "line2", "line3"]
+        assert out.split("\n")[-4:-1] == ["line1", "line2", "line3"]
 
     def test_marker_collision_is_resolved(self, monkeypatch):
         """Regression guard for the `while marker in payload` retry.
@@ -263,14 +262,10 @@ class TestWrapStdinHeredoc:
 
         monkeypatch.setattr(_paths.secrets, "token_hex", fake_token_hex)
 
-        payload = b"here is TRPC_STDIN_EOF_" + colliding_hex.encode() + b" inside payload"
-        out = wrap_stdin_heredoc("cmd", payload)
-        # The chosen marker must be the non-colliding one.
-        assert f"TRPC_STDIN_EOF_{safe_hex}" in out
-        # Exactly the colliding hex must NOT be the final marker
-        opening_line = out.split("\n", 1)[0]
-        assert colliding_hex not in opening_line or safe_hex in opening_line
-        # Collision detection must have actually consumed the first candidate.
+        payload = f"TRPC_STDIN_EOF_{colliding_hex}\n".encode()
+        out = wrap_stdin_heredoc("cat", payload)
+        assert f"<< 'TRPC_STDIN_EOF_{safe_hex}'" in out
+        assert subprocess.check_output(["bash", "-c", out]) == payload
         assert calls["n"] >= 2
 
     def test_binary_marker_collision_with_command_is_resolved(self, monkeypatch):
@@ -299,4 +294,5 @@ class TestWrapStdinHeredoc:
         out = wrap_stdin_heredoc(command, payload)
         # Must use the safe hex on the binary path.
         assert f"base64 -d << 'TRPC_STDIN_EOF_{safe_hex}'" in out
+        assert subprocess.check_output(["bash", "-c", out]) == payload
         assert calls["n"] >= 2
