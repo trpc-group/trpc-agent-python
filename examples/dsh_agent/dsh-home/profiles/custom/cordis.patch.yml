@@ -18,4 +18,9 @@
 #         api: openai-completions
 #         models:
 #           - id: your-model
-[]
+#
+# `weather-tool` is a local file plugin resolved relative to this file.
+# It registers the `get_weather_report` tool used by the DSH quickstart docs.
+- insert:
+    - id: weather-tool
+      name: './plugins/weather-tool.mjs'
