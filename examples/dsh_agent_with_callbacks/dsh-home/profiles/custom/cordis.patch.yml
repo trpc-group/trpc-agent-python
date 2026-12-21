@@ -1,0 +1,12 @@
+# Custom DSH profile for the DSHAgent callbacks example.
+#
+# DSHAgent generates `llm-pi-ai` routes from DSHConfig.model (a
+# DSHModelProvider or a list of them), so this profile only needs the bundle
+# composition plus one local tool plugin.
+#
+# `weather-tool` is a local file plugin: `./plugins/weather-tool.mjs` is
+# resolved relative to this file. It gives the callbacks demo a deterministic
+# tool call to observe through before_tool_callback and after_tool_callback.
+- insert:
+    - id: weather-tool
+      name: './plugins/weather-tool.mjs'
