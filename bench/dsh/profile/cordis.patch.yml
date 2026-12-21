@@ -1,0 +1,8 @@
+# Benchmark DSH profile.
+#
+# DSHAgent generates the `llm-pi-ai` route from DSHConfig.model. The local
+# bench-tool plugin provides the add_numbers tool used by the loop and tools
+# benchmark scripts.
+- insert:
+    - id: bench-tool
+      name: './plugins/bench-tool.mjs'

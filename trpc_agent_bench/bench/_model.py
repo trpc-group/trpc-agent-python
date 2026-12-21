@@ -121,10 +121,36 @@ def reply_from_script(
     )
 
 
+def _message_text(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str))
+    return ""
+
+
+def _is_injected_user_message(message: dict[str, Any]) -> bool:
+    """Return whether a message is a DSH-injected context message.
+
+    DSH injects runtime context, skill catalogs, and time reminders as
+    ``role: user`` messages wrapped in ``<system-reminder>``. They are not
+    user turns, so they must not affect the scripted turn index.
+    """
+
+    if message.get("role") != "user":
+        return False
+    text = _message_text(message).lstrip()
+    return text.startswith(("<system-reminder>", "Current runtime context.", "Current runtime context:"))
+
+
 def request_position(messages: list[dict[str, Any]]) -> tuple[int, int]:
     """Return the zero-based turn and reply index for one model request."""
 
-    user_indexes = [index for index, message in enumerate(messages) if message.get("role") == "user"]
+    user_indexes = [
+        index for index, message in enumerate(messages)
+        if message.get("role") == "user" and not _is_injected_user_message(message)
+    ]
     if not user_indexes:
         raise ValueError("model request has no user message")
     turn = len(user_indexes) - 1
