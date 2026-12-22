@@ -1,0 +1,26 @@
+# Custom DSH profile for the DSHAgent example.
+#
+# DSHAgent generates `llm-pi-ai` routes from DSHConfig.model (a
+# DSHModelProvider or a list of them), so this profile only needs the bundle
+# composition. Each DSHModelProvider.api selects the wire protocol; its
+# api_key is exported through a per-provider environment variable and
+# referenced by the generated route's apiKeyEnv.
+#
+# If DSHConfig.model is None, DSHAgent generates no route and the profile owns
+# the model configuration. Add your own route here, for example:
+#
+# - id: llm-pi-ai
+#   config:
+#     providers:
+#       my-gateway:
+#         apiKeyEnv: MY_GATEWAY_API_KEY
+#         baseURL: https://gateway.example/v1
+#         api: openai-completions
+#         models:
+#           - id: your-model
+#
+# `weather-tool` is a local file plugin resolved relative to this file.
+# It registers the `get_weather_report` tool used by the DSH quickstart docs.
+- insert:
+    - id: weather-tool
+      name: './plugins/weather-tool.mjs'

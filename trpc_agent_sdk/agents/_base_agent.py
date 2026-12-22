@@ -302,7 +302,7 @@ class BaseAgent(AgentABC):
             try:
                 gen_co = run_stream_filters(ctx.agent_context, None, self.filters, handle)  # type: ignore
                 async for event in gen_co:
-                    if t_first_visible is None and event.has_content():
+                    if t_first_visible is None and event.visible and event.has_content():
                         t_first_visible = time.monotonic()
                     if event.partial:
                         if event.content and event.content.parts:

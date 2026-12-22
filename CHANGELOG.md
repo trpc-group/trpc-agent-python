@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.2.5](https://github.com/trpc-group/trpc-agent-python/releases/tag/v1.2.5) (2026-12-22)
+
+### Features
+
+* DSHAgent: Added `DSHAgent` backed by DeepSeek Harness (DSH), wrapping the DSH Python SDK and running the DSH Node.js runtime as a subprocess over stdio JSON-RPC. It converts DSH streaming deltas, assistant messages, and tool results into standard tRPC-Agent events, isolates sessions by `(app_name, user_id, session_id)`, supports per-user workspaces and custom DSH plugins, bridges DSH session JSONL snapshots with the framework `SessionService` (or user-managed persistence via `custom_persistent`), and forwards per-turn metadata to DSH plugins. ([#387](https://github.com/trpc-group/trpc-agent-python/pull/387))
+* DSHAgent: Added cancellation support through the `session/trpc-cancel` protocol, settling the active turn to `idle`, persisting the session snapshot, and raising `RunCancelledException` to the Runner. Added the `dsh_agent_with_cancel` example. ([#392](https://github.com/trpc-group/trpc-agent-python/pull/392))
+* DSHAgent: Added steering support through the `session/trpc-steer` protocol, allowing steering messages to be injected into a running turn and applied at the next DSH step. Added the `dsh_agent_with_steering` example. ([#393](https://github.com/trpc-group/trpc-agent-python/pull/393))
+* DSHAgent: Added telemetry integration with `CustomTraceReporter` and `CustomMetricsReporter`, reporting LLM and tool spans plus normalized token usage and `gen_ai` metrics from converted DSH events. ([#394](https://github.com/trpc-group/trpc-agent-python/pull/394))
+* DSHAgent: Added multi-provider and multi-model configuration with `DSHModelProvider`, `DSHModel`, `DSHProviderAPI`, and per-turn model selection with `DSHRunModel` and `DSHRunInput.model`; the default model is selected by `DSHModel(default=True)`, and profiles remain the fallback when `DSHConfig.model` is unset. ([#395](https://github.com/trpc-group/trpc-agent-python/pull/395))
+* DSHAgent: Added per-turn API key support with `DSHRunModel.api_key` and `custom_dsh_input`, applying protocol-specific auth headers in the DSH runtime while keeping credentials out of the DSH session. Added the `dsh_agent_with_custom` example with dual-model, per-user API key, and request metadata routing. ([#396](https://github.com/trpc-group/trpc-agent-python/pull/396))
+* DSHAgent: Added read-only `before_model_callback`, `after_model_callback`, `before_tool_callback`, and `after_tool_callback` callbacks triggered from converted tRPC events, plus the `dsh_agent_with_callbacks` example. ([#399](https://github.com/trpc-group/trpc-agent-python/pull/399))
+
+### Docs
+
+* Added the DSHAgent design and usage documentation, including deployment comparison, architecture, and sequence diagrams, and guides for custom plugins, request metadata, dynamic model routing, cancellation, steering, callbacks, and API keys. ([#402](https://github.com/trpc-group/trpc-agent-python/pull/402))
+
+### Internal
+
+* Added the `dsh.base` benchmark target with DSHAgent benchmarks and results, and expanded regression coverage for DSH runtime lifecycle, session persistence, cancellation, steering, telemetry, model routing, API keys, and callbacks. ([#402](https://github.com/trpc-group/trpc-agent-python/pull/402))
+
 ## [1.2.4](https://github.com/trpc-group/trpc-agent-python/releases/tag/v1.2.4) (2026-12-18)
 
 ### Bug Fixes

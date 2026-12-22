@@ -10,6 +10,7 @@ Covers:
 - extract_state_delta: app/user/session/temp prefix handling
 - merge_state: merge with/without copy
 - session_key, app_state_key, user_state_key formatting
+- is_internal_state_key: framework-internal state key detection
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from trpc_agent_sdk.sessions._utils import (
     app_state_key,
     extract_state_delta,
     find_events_for_summary,
+    is_internal_state_key,
     merge_state,
     session_key,
     user_state_key,
@@ -293,3 +295,25 @@ class TestKeyFunctions:
 
     def test_user_state_key_empty(self):
         assert user_state_key("", "") == "user_state::"
+
+
+class TestIsInternalStateKey:
+
+    @pytest.mark.parametrize("key", [
+        "_trpc_graph_checkpoints",
+        "_trpc_graph_pending_interrupt",
+        "_trpc_dsh_session",
+    ])
+    def test_internal_keys(self, key):
+        assert is_internal_state_key(key) is True
+
+    @pytest.mark.parametrize("key", [
+        "recipe",
+        "trpc_graph_checkpoints",
+        "_trpc",
+        "",
+        None,
+        1,
+    ])
+    def test_business_keys(self, key):
+        assert is_internal_state_key(key) is False

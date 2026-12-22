@@ -209,6 +209,65 @@ def test_request_position_counts_turns_and_replies() -> None:
     assert request_position([{"role": "user", "content": "only"}]) == (0, 0)
 
 
+def test_request_position_ignores_dsh_injected_user_messages() -> None:
+    messages = [
+        {
+            "role": "system",
+            "content": "system prompt"
+        },
+        {
+            "role": "user",
+            "content": [{
+                "type": "text",
+                "text": "Say ok."
+            }],
+        },
+        {
+            "role":
+            "user",
+            "content": [{
+                "type":
+                "text",
+                "text":
+                "<system-reminder>\nThe following information describes your current session:\n</system-reminder>",
+            }],
+        },
+        {
+            "role":
+            "user",
+            "content": [{
+                "type": "text",
+                "text": "<system-reminder>\nA skill is a reusable set of instructions.\n</system-reminder>",
+            }],
+        },
+        {
+            "role": "assistant",
+            "content": "ok"
+        },
+        {
+            "role": "user",
+            "content": [{
+                "type": "text",
+                "text": "Second question."
+            }],
+        },
+        {
+            "role": "user",
+            "content": "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.",
+        },
+        {
+            "role": "assistant",
+            "content": "tool call"
+        },
+        {
+            "role": "tool",
+            "content": "result"
+        },
+    ]
+    assert request_position(messages) == (1, 1)
+    assert request_position(messages[:5]) == (0, 1)
+
+
 def test_write_result_uses_description_env_and_explicit_override(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
