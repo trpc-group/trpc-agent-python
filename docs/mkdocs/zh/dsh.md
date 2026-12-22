@@ -1,4 +1,4 @@
-# DSHAgent：将 DeepSeek Harness 插件生态无缝引入 tRPC-Agent 服务
+# tRPC-Agent: 使用 DSHAgent 快速部署 tRPC 服务
 
 > 在业务场景中，DSH 作为一个 Node.js 运行时，难以直接接入到 tRPC 服务治理体系。为此，tRPC-Agent 通过支持 `DSHAgent`，封装了 DSH Python SDK 以驱动其 AgentRuntime，在复用 DSH 丰富的官方、社区及业务插件生态的同时，使其可以快速部署成 tRPC 服务。
 
@@ -6,22 +6,15 @@
 
 DeepSeek Harness（简称 DSH）是 DeepSeek 开源的 Agent Harness（Agent 运行时），核心设计是 **everything-is-a-plugin**（基于 Cordis）：模型、工具、skill、sandbox、session 持久化、CLI/Web UI 都可以作为插件存在。
 
-凭借强大的规划底座和丰富的官方/社区插件生态，DSH 获得了广泛关注，许多业务同学也积极尝试在自己的实际场景中引入并落地 DSH 应用。但在将其推进至生产部署并转化为线上多用户高并发服务的过程中，大家普遍反馈遇到了以下两个核心痛点：
+凭借强大灵活的AgentRuntime和丰富的官方/社区插件生态，DSH 获得了广泛关注，许多业务同学也积极尝试在自己的实际场景中引入并落地 DSH 应用。但在将其推进至生产部署并转化为线上多用户高并发服务的过程中，大家普遍反馈遇到了以下两个核心痛点：
 
-- **生态复用成本高**：DSH 丰富的工具和插件均基于 Node.js 编写，如果直接使用标准的 Python 版 tRPC-Agent 提供服务，就必须将这套庞大的插件生态用 Python 重新实现一遍，不仅开发成本极高，也无法共享 DSH 社区后续持续迭代的生态红利。
-- **服务化与多租户落地困难**：如果单独起一个 DSH 容器节点提供服务，又面临着需要自行解决子进程生命周期托管、多用户高并发会话映射与存储（如 Redis/MySQL 的打通）、流式事件适配、服务可观测性等一系列复杂的线上服务治理问题。
+- **生态复用成本高**：DSH 丰富的工具和插件均基于 Node.js 编写，如果直接使用标准的 Python 版 tRPC-Agent 提供服务，就必须将服务治理生态插件生态用 Python 重新实现一遍，不仅开发成本极高，也无法共享 DSH 社区后续持续迭代的生态红利。
+- **服务化与多租户落地困难**：如果单独起一个 DSH 容器节点提供服务，又面临着需要自行解决子进程生命周期管理、多用户并发会话映射与存储（如 Redis/MySQL 的打通）、流式事件适配、服务可观测性等一系列复杂的线上服务治理问题。
 
 为了解决上述问题，tRPC-Agent 提供了 `DSHAgent`。它封装了 DSH Python SDK 以执行其 AgentRuntime，在保留 DSH 原生 Node.js 插件生态优势的同时，使其可以作为标准的 tRPC 接口快速部署成服务，复用已有的服务治理能力：
 
-```text
-直接部署 dsh：
-  业务代码 ──► dsh CLI / Web ──► 插件
-  （进程、会话、协议、多租户、服务治理都需要自己接）
+<img src="../assets/imgs/dsh_pic1.png" width="800" />
 
-通过 DSHAgent：
-  业务代码 ──► tRPC-Agent 服务 ──► DSHAgent ──► dsh runtime ──► 插件
-  （复用 tRPC 服务治理能力，保留 DSH 原生插件生态）
-```
 ---
 
 ## 2. 架构设计
@@ -38,92 +31,13 @@ DSHAgent 将一次标准的 tRPC-Agent 调用转成一轮 DSH Run，并通过插
 - **DSH Runtime 会话管理**：通过注入 trpc-session-backend 的 DSH 插件，打通框架的 SessionService，从而可以复用已有的 Session生态组件（Redis/Mysql等），如果用户希望自己提供这类 Session 存储 DSH 插件，可以通过 custom_persistent=True，关掉 trpc 相关 DSH 插件的注入；
 - **DSH Runtime 集成用户定制插件**：支持用户在 DSH Profile（如 cordis.patch.yml 和 plugins 目录）中定制业务私有插件（如私有工具、审计日志、安全拦截器等），并通过 DSHAgent 的 custom_dsh_input 动态传入上下文，实现业务插件、社区生态与框架原生插件的按需混用与分层扩展；
 
-```text
-+-------------------------------------------------------------------+
-|                        tRPC-Agent Runner                          |
-|                                                                   |
-|         run_async() / tRPC Event (streaming response, etc.)       |
-+----------------─────────────────┬─────────────────────────────────+
-                                  │
-                                  ▼
-+-------------------------------------------------------------------+
-|                            DSHAgent                               |
-|                                                                   |
-|   - DSH Runtime进程生命周期管理 (init() / destroy())                 |
-|   - 协议转换 (DSH Frame -> tRPC Event)                            |
-|   - 状态隔离与 custom_persistent 存储选择                             |
-+----------------─────────────────┬─────────────────────────────────+
-                                  │
-                   stdio JSON-RPC │ (trpc-prompt / trpc-jsonl)
-                                  ▼
-+-------------------------------------------------------------------+
-|                   DSH Runtime (Node.js Process)                   |
-|                                                                   |
-|  +-------------------------------------------------------------+  |
-|  |                    trpc-jsonrpc-server                      |  |
-|  |                                                             |  |
-|  |  - session/trpc-prompt (首轮 create / 后续 resume)          |  |
-|  |  - session/trpc-cancel (取消当前 turn)                       |  |
-|  |  - session/trpc-steer  (注入插话 message)                    |  |
-|  |  - session/trpc-jsonl  (获取会话快照)                        |  |
-|  +-------------------------------------------------------------+  |
-|  +-------------------------------------------------------------+  |
-|  |                   trpc-session-backend                      |  |
-|  |                                                             |  |
-|  |  - custom_persistent=False 时，负责从 jsonl 构建/导出 session|  |
-|  +-------------------------------------------------------------+  |
-|  +-------------------------------------------------------------+  |
-|  |                   trpc-request-context                      |  |
-|  |                                                             |  |
-|  |  - 将 meta (tenant_id / trace_id) 隔离传递给 JS 业务插件     |  |
-|  +-------------------------------------------------------------+  |
-|  +-------------------------------------------------------------+  |
-|  |                      DSH AgentLoop & Plugins                |  |
-|  |                                                             |  |
-|  |  - model provider / tool / skill / terminal / sandbox       |  |
-|  +-------------------------------------------------------------+  |
-+-------------------------------------------------------------------+
-```
+<img src="../assets/imgs/dsh_pic2.png" width="800" />
 
 ### 2.2 DSHAgent处理时序
 
 以一次与 DSHAgent 的会话为例，Python 侧的 DSHAgent 会先从 SessionService 中读取历史会话 JSONL 快照并与用户 Prompt 一起发送给 JS 侧的 DSHProcess；DSHRuntime 接收并恢复会话后开始执行请求，并将生成的 Token（assistant.delta）及工具调用事件实时流式回传；执行结束后，DSHAgent 将会获取最新会话快照并写回 SessionService，从而完成会话状态的持久化，以支持跨节点调用。
 
-```text
- Runner (Python)        DSHAgent (Python)       SessionService (Python)      DSHProcess (JS)
-   │                           │                         │                          │
-   │ run_async(ctx)            │                         │                          │
-   ├──────────────────────────►│                         │                          │
-   │                           │ read Session.state      │                          │
-   │                           ├────────────────────────►│  (jsonl string or "")    │
-   │                           │                         │                          │
-   │                           │ session/trpc-prompt     │                          │
-   │                           │ { sessionId,            │                          │
-   │                           │   contentBlocks,        │                          │
-   │                           │   jsonl, cwd,           │                          │
-   │                           │   meta, model? }        │                          │
-   │                           ├─────────────────────────┼─────────────────────────►│
-   │                           │                         │                          ├── jsonl == ""?
-   │                           │                         │                          │   ├─ create
-   │                           │                         │                          │   └─ resume
-   │                           │                         │                          ├── followup(input)
-   │                           │◄── receipt {messageId} ─┼──────────────────────────┤
-   │                           │◄── assistant.delta ─────┼──────────────────────────┤ stream chunk
-   │◄── Event (partial) ───────┤                         │                          │
-   │                           │◄── session.event(tool) ─┼──────────────────────────┤ tool call/result
-   │◄── Event (full) ──────────┤                         │                          │
-   │                           │◄── status(idle) ────────┼──────────────────────────┤ finished
-   │                           │                         │                          │
-   │                           │ session/trpc-jsonl      │                          │
-   │                           ├─────────────────────────┼─────────────────────────►│ (Only if custom_persistent=False)
-   │                           │◄── {jsonl} ─────────────┼──────────────────────────┤
-   │                           │ write_state_delta       │                          │
-   │                           │ { jsonl }               │                          │
-   │                           ├────────────────────────►│                          │
-   │                           │                         │                          │
-   │◄── final response ────────┤                         │                          │
-   │                           │                         │                          │
-```
+<img src="../assets/imgs/dsh_pic3.png" width="1000" />
 
 ---
 
@@ -185,13 +99,13 @@ from trpc_agent_sdk.context import InvocationContext
 # 定义每轮多用户工作区隔离的回调
 async def custom_dsh_input(ctx: InvocationContext, run_input: DSHRunInput) -> None:
     # 注意到，DSH启动时候，默认使用的是本地目录作为各用户的执行环境，必须要保证对应路径存在，因此需要通过回调提前创建好路径
-    # 如果使用远程沙箱（CubeSandbox），可以根据业务自身需要来指定沙箱中的cwd路径，关于沙箱示例，见下面更多用法（这个例子我们暂时不加，我们先把已有的内容写好）
+    # 当前远程沙箱多租户支持，还是DSH实验性的特性（沙箱相关接口从v0.1->v0.3改了多个版本），且暂时还没有官方CubeSandbox的支持，建议本地挂载远程共享磁盘，让Agent做有限的操作
     cwd = Path("dsh-workspace") / ctx.user_id
     cwd.mkdir(parents=True, exist_ok=True)
     run_input.cwd = str(cwd.resolve())
 
 async def main():
-    # 配置底座启动参数和模型路由（请替换为实际可用的 base_url、模型名和 api_key）
+    # 配置DSH进程启动参数和模型路由（请替换为实际可用的 base_url、模型名和 api_key）
     config = DSHConfig(
         dsh_home="dsh-home",
         profile="my-agent",
@@ -390,16 +304,54 @@ export function apply(ctx) {
 在多租户等业务场景中，通常需要按每轮请求动态切换底层模型，或根据当前用户路由不同的 API Key 进行独立计费。通过在 `custom_dsh_input` 回调中动态修改 `run_input.model` 参数，即可实现模型和凭据的动态切换：
 
 ```python
-async def custom_dsh_input(ctx: InvocationContext, run_input: DSHRunInput) -> None:
-    # 框架默认初始化了 DSHConfig 中默认模型的路由配置，可以在此按用户或请求改写底层路由
-    if run_input.model is not None:
-        # 动态指定本轮调用的底层模型
-        run_input.model.model = "deepseek-reasoner" if ctx.user_id == "admin" else "deepseek-chat"
-        # 覆盖本轮调用的专属 API Key
-        run_input.model.api_key = "sk-user-specific-key-xxx"
-```
+from trpc_agent_sdk.context import InvocationContext
+from trpc_agent_sdk.plugins.dsh import (
+    DSHConfig,
+    DSHModel,
+    DSHModelProvider,
+    DSHProviderAPI,
+    DSHRunInput,
+)
 
-本回调中设置的 `api_key` 仅作为一次性握手凭证在子进程内部鉴权，**绝对不会**被写入 DSH 的 Session 历史快照（JSONL 文本）中，以此确保多租户会话持久化时的凭证安全。
+# DSHConfig.model 可以配置 List[DSHModelProvider]；多个模型时指定一个 default=True
+config = DSHConfig(
+    dsh_home="dsh-home",
+    profile="my-agent",
+    model=[
+        DSHModelProvider(
+            provider="deepseek",
+            api=DSHProviderAPI.OPENAI_COMPLETIONS,
+            base_url="https://api.deepseek.com/v1",
+            models=[
+                DSHModel(id="deepseek-chat", default=True),
+                DSHModel(id="deepseek-reasoner"),
+            ],
+        ),
+        DSHModelProvider(
+            provider="gateway",
+            api=DSHProviderAPI.OPENAI_COMPLETIONS,
+            base_url="https://gateway.example/v1",
+            models=[DSHModel(id="gpt-4o")],
+        ),
+    ],
+)
+
+async def custom_dsh_input(ctx: InvocationContext, run_input: DSHRunInput) -> None:
+    # 框架默认初始化了 DSHConfig 中默认 provider/model，可以在此按用户或请求改写
+    if run_input.model is None:
+        return
+    if ctx.user_id == "admin":
+        # 选择对应 provider 下的模型时，provider 和 model 要一起改
+        run_input.model.provider = "deepseek"
+        run_input.model.model = "deepseek-reasoner"
+    else:
+        run_input.model.provider = "gateway"
+        run_input.model.model = "gpt-4o"
+    # 如果在此设置 API_KEY 时（不同用户不一样API_KEY），DSHModelProvider 中不要配置 API_KEY
+    # 如果不在此设置 API_KEY，则默认将会使用config里配置的
+    # 注意，因为DSH本身设计限制，很难实现动态模型列表增减，需要在进程启动前统一注册好模型
+    run_input.model.api_key = "sk-user-specific-key-xxx"
+```
 
 完整示例见：[examples/dsh_agent_with_custom](../../../examples/dsh_agent_with_custom)
 
@@ -478,7 +430,7 @@ agent = DSHAgent(
 ```
 
 回调注册后，在 Agent 执行过程中会自动触发这些回调以读取对应的执行状态和入参。需要注意的是，由于 DSH 运行在独立的 Node.js 子进程中，这些回调属于跨进程的**受限只读回调**：
-- **只读观察**：回调仅供读取执行状态或输入输出参数，其返回值会被忽略，不支持通过修改参数或返回值来干预或改变 JS 侧底座 Runtime 的实际执行。
+- **只读观察**：回调仅供读取执行状态或输入输出参数，其返回值会被忽略，不支持通过修改参数或返回值来干预或改变 JS 侧 Runtime 的实际执行。
 - **异步解耦**：这些回调是在 Python 侧接收到子进程事件通知帧时异步触发的（非执行前拦截器）。如需要阻断工具执行、劫持模型请求或干预执行流，应当使用 `custom_dsh_input`、DSH 插件或自定义 JS 插件。
 
 完整示例见：[examples/dsh_agent_with_callbacks](../../../examples/dsh_agent_with_callbacks)
