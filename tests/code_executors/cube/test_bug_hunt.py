@@ -81,9 +81,8 @@ def mock_client():
 # Originally ``wrap_stdin_heredoc`` did
 # ``stdin.decode("utf-8", errors="replace")``, lossily turning any
 # non-UTF-8 byte into U+FFFD before reaching the sandbox. The fix
-# routes binary payloads through a ``base64 -d | cmd`` heredoc so the
-# original bytes reach the command's stdin verbatim. UTF-8 payloads
-# still take the simple ``cmd << 'MARKER'`` text fast path.
+# routes binary payloads through a ``base64 -d`` heredoc so the
+# original bytes reach the command's stdin verbatim.
 #
 # This regression test drives the rendered command through real bash
 # and asserts byte-for-byte recovery for every byte 0x00..0xff.
@@ -138,14 +137,14 @@ def test_bug2_marker_collision_against_command(monkeypatch):
     colliding_marker = f"TRPC_STDIN_EOF_{colliding_hex}"
     safe_marker = f"TRPC_STDIN_EOF_{safe_hex}"
     adversarial_cmd = f"cat\n{colliding_marker}\necho after"
-    payload = b"harmless body"
+    payload = b"harmless body\n"
 
     out = _paths.wrap_stdin_heredoc(adversarial_cmd, payload)
 
     # Collision detection must have consumed the first candidate and
     # selected the safe marker as the actual heredoc delimiter.
     assert calls["n"] >= 2
-    assert out.endswith(f"\n{safe_marker}")
+    assert f"\n{safe_marker}\n" in out
     assert f"<< '{safe_marker}'" in out
     # The adversarial line in the command remains as data, but it must
     # NOT match the chosen heredoc delimiter.

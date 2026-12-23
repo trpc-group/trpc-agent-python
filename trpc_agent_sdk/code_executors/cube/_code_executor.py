@@ -198,10 +198,9 @@ class CubeCodeExecutor(BaseCodeExecutor):
     ) -> CodeExecutionResult:
         """Run each code block in the bound sandbox and aggregate output.
 
-        Code is fed to the interpreter via stdin (heredoc-wrapped by
-        :meth:`CubeSandboxClient.commands_run`), which keeps multi-line
-        payloads with arbitrary quoting safe without shell-escaping the
-        whole block. Bash blocks are executed as a **login shell**
+        :meth:`CubeSandboxClient.commands_run` feeds the code to the
+        interpreter via stdin, preserving its quoting and line endings.
+        Bash blocks are executed as a **login shell**
         (``bash -l``) so ``/etc/profile``, ``/etc/profile.d/*`` and
         ``~/.bash_profile`` populate ``PATH`` — Cube/E2B templates
         commonly install toolchains (``uv``/``conda``/``nvm``/``rye``)
