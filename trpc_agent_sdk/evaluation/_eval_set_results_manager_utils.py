@@ -176,9 +176,9 @@ def build_eval_set_result_summary(
         run_metric_agg: dict[str, dict] = {}
         for c in cases:
             _add_status(case_status_counts, c.final_eval_status)
-            _add_status(run_status_counts, c.final_eval_status)
             _merge_metric_agg(run_metric_agg, c.overall_eval_metric_results)
         run_status = _overall_status_from_counts(case_status_counts)
+        _add_status(run_status_counts, run_status)
         run_summaries_list.append(
             EvalSetRunSummary(
                 run_id=run_id,
