@@ -66,6 +66,7 @@ class LocalProgramSession(BaseProgramSession):
         self._lines: list[str] = []
         self._partial = ""
         self._poll_cursor = 0
+        self._poll_column = 0
 
         self._stdout = ""
         self._stderr = ""
@@ -168,29 +169,36 @@ class LocalProgramSession(BaseProgramSession):
         self._line_base += drop
         if self._poll_cursor < self._line_base:
             self._poll_cursor = self._line_base
+            self._poll_column = 0
 
     @override
     async def poll(self, limit: Optional[int] = None) -> ProgramPoll:
         async with self._lock:
             start = self._poll_cursor
-            if start < self._line_base:
-                start = self._line_base
-                self._poll_cursor = start
-            end = self._line_base + len(self._lines)
+            tail = self._line_base + len(self._lines)
+            end = tail
             if limit is not None and limit > 0:
                 end = min(end, start + limit)
 
+            # A previously polled prefix follows its line when a newline or
+            # process exit moves it from _partial to _lines.
+            skip = self._poll_column
             out = ""
             if end > start:
-                out = "\n".join(self._lines[start - self._line_base:end - self._line_base])
-            if end == self._line_base + len(self._lines) and self._partial:
-                out = f"{out}\n{self._partial}" if out else self._partial
+                lines = self._lines[start - self._line_base:end - self._line_base]
+                # A split CRLF can shorten the first line by one character.
+                skip = min(skip, len(lines[0]))
+                out = "\n".join(lines)
+            partial = self._partial if end == tail else ""
+            if partial:
+                out = f"{out}\n{partial}" if out else partial
 
             self._poll_cursor = end
+            self._poll_column = len(partial)
             status = PROGRAM_STATUS_RUNNING if self._finished_at is None else PROGRAM_STATUS_EXITED
             return ProgramPoll(
                 status=status,
-                output=out,
+                output=out[skip:],
                 offset=start,
                 next_offset=end,
                 exit_code=self._exit_code,
